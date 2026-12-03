@@ -1,97 +1,107 @@
 const DEFAULT_MAX_TOKENS = 8192;
-const DEFAULT_EXA_SEARCH_PATH = '/search';
-const DEFAULT_EXA_NUM_RESULTS = 5;
-const MAX_SEARCH_QUERY_LENGTH = 400;
+const MIB = 1024 * 1024;
+const MAX_CHAT_BODY_BYTES = 32 * MIB;
+const MAX_CONVERT_BODY_BYTES = 16 * MIB;
+const MAX_CONVERT_FILE_BYTES = 15 * MIB;
+const MAX_CONVERT_FILES = 5;
+const MAX_MCP_BODY_BYTES = 256 * 1024;
+const MAX_UPSTREAM_JSON_BYTES = 2 * MIB;
+const MAX_UPSTREAM_ERROR_BYTES = 32 * 1024;
+
+const routes = new Map([
+  ['/api/config', { method: 'GET', handler: handleConfig, public: true }],
+  ['/api/models', { method: 'GET', handler: handleModels }],
+  ['/api/chat', { method: 'POST', handler: handleChat }],
+  ['/api/convert', { method: 'POST', handler: handleConvert }],
+  ['/api/mcp/tools', { method: 'GET', handler: handleMcpTools }],
+  ['/api/mcp/call', { method: 'POST', handler: handleMcpCall }],
+]);
+
+class BodyTooLargeError extends Error {}
 
 export default {
   async fetch(request, env) {
-    const url = new URL(request.url);
+    const { pathname } = new URL(request.url);
+    const headers = corsHeaders(request, env);
 
+    if (request.headers.has('origin') && !headers['Access-Control-Allow-Origin']) {
+      return json({ error: 'Origin not allowed' }, 403, headers);
+    }
     if (request.method === 'OPTIONS') {
-      return new Response(null, { headers: corsHeaders(request, env) });
+      return new Response(null, { status: 204, headers: { ...headers, 'Access-Control-Max-Age': '600' } });
     }
 
+    const route = routes.get(pathname);
+    if (!route) return json({ error: 'Not found' }, 404, headers);
+    if (request.method !== route.method) {
+      return json({ error: 'Method not allowed' }, 405, { ...headers, Allow: route.method });
+    }
     try {
-      switch (url.pathname) {
-        case '/api/config':
-          if (request.method === 'GET') return handleConfig(request, env);
-          break;
-        case '/api/models':
-          if (request.method === 'GET') return handleModels(request, env);
-          break;
-        case '/api/chat':
-          if (request.method === 'POST') return handleChat(request, env);
-          break;
-        case '/api/search':
-          if (request.method === 'POST') return handleSearch(request, env);
-          break;
-        case '/api/fetch':
-          if (request.method === 'POST') return handleFetch(request, env);
-          break;
-        case '/api/convert':
-          if (request.method === 'POST') return handleConvert(request, env);
-          break;
+      if (!route.public) {
+        if (!env.ACCESS_KEY) return json({ error: 'Server ACCESS_KEY is not configured' }, 500, headers);
+        if (!await verifyAccessKey(request, env.ACCESS_KEY)) {
+          return json({ error: 'Unauthorized' }, 401, { ...headers, 'WWW-Authenticate': 'Bearer' });
+        }
       }
+      return await route.handler(request, env, headers);
     } catch (error) {
-      return json({ error: error?.message || 'Internal error' }, 500, request, env);
+      if (error instanceof BodyTooLargeError) return json({ error: '请求体过大，请减少附件或开一个新会话。' }, 413, headers);
+      console.error(JSON.stringify({ event: 'api_request_failed', path: pathname, error: error?.name }));
+      return json({ error: 'Internal server error' }, 500, headers);
     }
-
-    return json({ error: 'Not found' }, 404, request, env);
   },
 };
 
-function handleConfig(request, env) {
+function handleConfig(_request, env, headers) {
   return json(
     {
       maxTokens: getMaxTokens(env),
-      search: {
-        enabled: Boolean(env.EXA_API_KEY || env.EXA_BASE_URL),
-        configured: Boolean(env.EXA_API_KEY),
-      },
       documentConversion: {
         enabled: Boolean(env.AI && typeof env.AI.toMarkdown === 'function'),
       },
+      mcp: {
+        enabled: parseMcpServers(env).length > 0,
+      },
     },
     200,
-    request,
-    env,
+    headers,
   );
 }
 
-async function handleConvert(request, env) {
-  const authError = verifyAccessKey(request, env);
-  if (authError) return authError;
-
+async function handleConvert(request, env, headers) {
   if (!env.AI || typeof env.AI.toMarkdown !== 'function') {
-    return json({ error: 'Server AI binding is not configured' }, 500, request, env);
+    return json({ error: 'Server AI binding is not configured' }, 500, headers);
   }
 
   let form;
   try {
-    form = await request.formData();
-  } catch {
-    return json({ error: 'Expected multipart/form-data' }, 400, request, env);
+    const contentType = request.headers.get('content-type') || '';
+    if (!/^multipart\/form-data(?:\s*;|$)/i.test(contentType)) {
+      return json({ error: 'Expected multipart/form-data' }, 400, headers);
+    }
+    form = await new Response(limitBody(request, MAX_CONVERT_BODY_BYTES), {
+      headers: { 'Content-Type': contentType },
+    }).formData();
+  } catch (error) {
+    if (error instanceof BodyTooLargeError) throw error;
+    return json({ error: 'Expected multipart/form-data' }, 400, headers);
   }
 
   const files = form.getAll('files').filter((entry) => entry instanceof File && entry.size > 0);
   if (!files.length) {
-    return json({ error: 'files is required' }, 400, request, env);
+    return json({ error: 'files is required' }, 400, headers);
   }
 
-  const docs = [];
-  for (const file of files) {
-    const buffer = await file.arrayBuffer();
-    docs.push({
-      name: file.name || 'file',
-      blob: new Blob([buffer], { type: file.type || 'application/octet-stream' }),
-    });
+  if (files.length > MAX_CONVERT_FILES || files.some((file) => file.size > MAX_CONVERT_FILE_BYTES)) {
+    return json({ error: '每次最多转换 5 个文件，单个文件不得超过 15 MiB。' }, 413, headers);
   }
+  const docs = files.map((file) => ({ name: file.name || 'file', blob: file }));
 
   let converted;
   try {
     converted = await env.AI.toMarkdown(docs);
-  } catch (error) {
-    return json({ error: `文档转换失败：${error?.message || error}` }, 502, request, env);
+  } catch {
+    return json({ error: '云端文档转换失败，请重试或更换文件格式。' }, 502, headers);
   }
 
   const list = Array.isArray(converted) ? converted : [converted];
@@ -104,329 +114,377 @@ async function handleConvert(request, env) {
     error: typeof item?.error === 'string' ? item.error : '',
   }));
 
-  return json({ results }, 200, request, env);
+  return json({ results }, 200, headers);
 }
 
-async function handleModels(request, env) {
-  const authError = verifyAccessKey(request, env);
-  if (authError) return authError;
+async function handleModels(request, env, headers) {
+  if (!env.OPENAI_BASE_URL) {
+    return json({ error: 'Server OPENAI_BASE_URL is not configured' }, 500, headers);
+  }
+
+  const modelsUrl = buildUpstreamUrl(env.OPENAI_BASE_URL, '/v1/models');
 
   let upstream;
   try {
-    upstream = await fetch(joinUrl(env.OPENAI_BASE_URL, '/v1/models'), {
+    upstream = await fetch(modelsUrl, {
       method: 'GET',
-      headers: { Authorization: `Bearer ${env.OPENAI_API_KEY}` },
+      headers: upstreamHeaders(env),
+      redirect: 'manual',
+      signal: outboundSignal(request.signal, 15000),
     });
-  } catch (error) {
-    return json({ error: `无法连接上游 /v1/models：${error.message}` }, 502, request, env);
-  }
-
-  const text = await upstream.text();
-  let data;
-
-  try {
-    data = JSON.parse(text);
   } catch {
-    return json({ error: 'Invalid upstream /v1/models response', raw: text.slice(0, 500) }, 502, request, env);
+    return json({ error: '无法连接上游 /v1/models' }, 502, headers);
   }
 
   if (!upstream.ok) {
-    return json(
-      {
-        error: data?.error?.message || data?.error || `Upstream /v1/models failed with HTTP ${upstream.status}`,
-        upstreamStatus: upstream.status,
-      },
-      upstream.status,
-      request,
-      env,
-    );
+    return await upstreamError(upstream, '/v1/models', headers);
   }
 
-  const models = Array.isArray(data?.data)
-    ? data.data
-        .filter((item) => item && typeof item.id === 'string' && item.id.trim())
-        .map((item) => ({ id: item.id, label: item.id }))
-        .sort((a, b) => compareModelId(a.id, b.id))
-    : [];
+  let data;
+  try {
+    data = await readJson(upstream, MAX_UPSTREAM_JSON_BYTES);
+  } catch {
+    return json({ error: 'Invalid or oversized upstream /v1/models response' }, 502, headers);
+  }
 
-  return json({ models }, 200, request, env);
+  if (!Array.isArray(data?.data)) {
+    return json({ error: 'Upstream /v1/models response is missing the "data" array' }, 502, headers);
+  }
+
+  const models = data.data
+    .filter((item) => item && typeof item.id === 'string' && item.id.trim())
+    .map((item) => ({ id: item.id, label: item.id }))
+    .sort((a, b) => compareModelId(a.id, b.id));
+
+  return json({ models }, 200, headers);
 }
 
-async function handleChat(request, env) {
-  const authError = verifyAccessKey(request, env);
-  if (authError) return authError;
-
+async function handleChat(request, env, headers) {
   if (!env.OPENAI_BASE_URL) {
-    return json({ error: 'Server OPENAI_BASE_URL is not configured' }, 500, request, env);
+    return json({ error: 'Server OPENAI_BASE_URL is not configured' }, 500, headers);
   }
 
   let payload;
   try {
-    payload = await request.json();
-  } catch {
-    return json({ error: 'Invalid JSON body' }, 400, request, env);
+    payload = await readJson(request, MAX_CHAT_BODY_BYTES);
+  } catch (error) {
+    if (error instanceof BodyTooLargeError) throw error;
+    return json({ error: 'Invalid JSON body' }, 400, headers);
   }
 
   if (!Array.isArray(payload?.messages) || !payload.messages.length) {
-    return json({ error: 'messages is required' }, 400, request, env);
+    return json({ error: 'messages is required' }, 400, headers);
   }
 
-  const requestedMaxTokens = Number(payload.max_tokens);
-  payload.max_tokens = clampNumber(requestedMaxTokens, 1, 128000, getMaxTokens(env));
+  if (typeof payload.model !== 'string' || !payload.model.trim()) {
+    return json({ error: 'model is required' }, 400, headers);
+  }
+
+  const maxTokens = getMaxTokens(env);
+  const limitField = payload.max_completion_tokens == null ? 'max_tokens' : 'max_completion_tokens';
+  const requestedLimit = payload[limitField] ?? maxTokens;
+  delete payload.max_tokens;
+  delete payload.max_completion_tokens;
+  payload[limitField] = clampNumber(requestedLimit, 1, maxTokens, maxTokens);
+  // Each request returns one reply; don't allow the client to multiply the output budget.
+  delete payload.n;
   payload.stream = true;
 
   let upstream;
   try {
-    upstream = await fetch(joinUrl(env.OPENAI_BASE_URL, '/v1/chat/completions'), {
+    upstream = await fetch(buildUpstreamUrl(env.OPENAI_BASE_URL, '/v1/chat/completions'), {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${env.OPENAI_API_KEY}`,
-      },
+      headers: upstreamHeaders(env, true),
       body: JSON.stringify(payload),
+      redirect: 'manual',
+      signal: request.signal,
     });
-  } catch (error) {
-    return json({ error: `无法连接上游 /v1/chat/completions：${error.message}` }, 502, request, env);
+  } catch {
+    return json({ error: '无法连接上游 /v1/chat/completions' }, 502, headers);
   }
 
-  const headers = new Headers(corsHeaders(request, env));
-  const contentType = upstream.headers.get('content-type');
-  if (contentType) headers.set('content-type', contentType);
+  if (!upstream.ok) {
+    return await upstreamError(upstream, '/v1/chat/completions', headers);
+  }
 
-  if (!upstream.ok && !contentType?.includes('text/event-stream')) {
-    const text = await upstream.text();
-    let message = `Upstream chat failed with HTTP ${upstream.status}`;
+  const contentType = upstream.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+  if (!upstream.body || (contentType !== 'text/event-stream' && contentType !== 'application/json' && !contentType?.endsWith('+json'))) {
+    await upstream.body?.cancel().catch(() => {});
+    return json({ error: 'Unexpected upstream chat response' }, 502, headers);
+  }
+  if (contentType !== 'text/event-stream') {
     try {
-      const parsed = JSON.parse(text);
-      message = parsed?.error?.message || parsed?.error || message;
+      return json(await readJson(upstream, MAX_UPSTREAM_JSON_BYTES), 200, headers);
     } catch {
-      if (text) message = text.slice(0, 500);
+      return json({ error: 'Invalid or oversized upstream chat response' }, 502, headers);
     }
-    return json({ error: message, upstreamStatus: upstream.status }, upstream.status, request, env);
   }
-
-  headers.set('Cache-Control', 'no-cache, no-transform');
 
   return new Response(upstream.body, {
     status: upstream.status,
-    headers,
+    headers: {
+      ...headers,
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store, no-transform',
+      'X-Content-Type-Options': 'nosniff',
+    },
   });
 }
 
-async function handleSearch(request, env) {
-  const authError = verifyAccessKey(request, env);
-  if (authError) return authError;
+const DEFAULT_MCP_TIMEOUT_MS = 30000;
 
-  if (!env.EXA_API_KEY) {
-    return json({ error: 'Server EXA_API_KEY is not configured' }, 500, request, env);
+// 支持 JSON 数组、逗号/换行分隔，以及旧的单地址 MCP_SERVER_URL。
+function parseMcpServers(env) {
+  const entries = [];
+  const rawValue = env.MCP_SERVERS;
+
+  if (Array.isArray(rawValue)) {
+    entries.push(...rawValue);
+  } else {
+    const raw = String(rawValue || '').trim();
+    if (raw) {
+      if (raw.startsWith('[')) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) entries.push(...parsed);
+        } catch {
+          entries.push(...raw.split(/[\n,]+/));
+        }
+      } else {
+        entries.push(...raw.split(/[\n,]+/));
+      }
+    }
   }
 
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    return json({ error: 'Invalid JSON body' }, 400, request, env);
+  const legacy = String(env.MCP_SERVER_URL || '').trim();
+  if (legacy) entries.push(legacy);
+
+  const seen = new Set();
+  const usedIds = new Set();
+  const servers = [];
+
+  for (const entry of entries) {
+    const url = String(entry || '').trim();
+    if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
+    seen.add(url);
+
+    let base = 'mcp';
+    try {
+      base = new URL(url).hostname.replace(/^www\./i, '').split('.')[0] || 'mcp';
+    } catch {
+      // 保持默认 id
+    }
+    base = base.toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '') || 'mcp';
+
+    let id = base;
+    let suffix = 2;
+    while (usedIds.has(id)) {
+      id = `${base}-${suffix}`;
+      suffix += 1;
+    }
+    usedIds.add(id);
+    servers.push({ id, url });
   }
 
-  const query = String(body?.query || '').trim();
-  if (!query) {
-    return json({ error: 'query is required' }, 400, request, env);
-  }
+  return servers;
+}
 
-  const numResults = clampNumber(body?.numResults, 1, 20, DEFAULT_EXA_NUM_RESULTS);
-  const searchType = normalizeSearchType(body?.type, env);
-  const fresh = body?.fresh !== false;
-  const exaBase = normalizeBaseUrl(env.EXA_BASE_URL) || 'https://api.exa.ai';
-  const searchPath = normalizePath(env.EXA_SEARCH_PATH) || DEFAULT_EXA_SEARCH_PATH;
-
-  const searchPayload = {
-    query: query.slice(0, MAX_SEARCH_QUERY_LENGTH),
-    type: searchType,
-    numResults,
-    // highlights 是 Exa 针对查询抽取的「相关片段」，比整页正文（大量导航/模板噪音）更干净
-    contents: {
-      highlights: { query: query.slice(0, MAX_SEARCH_QUERY_LENGTH), maxCharacters: 2000 },
-      text: { maxCharacters: 3000, verbosity: 'compact' },
-    },
-  };
-
-  // 天气 / 股价 / 新闻这类需要最新数据的场景，强制抓取新鲜内容
-  if (fresh) searchPayload.contents.maxAgeHours = 0;
-
-  if (Array.isArray(body?.includeDomains) && body.includeDomains.length) {
-    searchPayload.includeDomains = body.includeDomains.slice(0, 20).map(String);
-  }
-  if (body?.category) {
-    searchPayload.category = String(body.category);
-  }
-  if (typeof body?.userLocation === 'string' && body.userLocation) {
-    searchPayload.userLocation = String(body.userLocation).slice(0, 2);
-  }
+// 以最小 MCP 客户端身份转发 JSON-RPC。两个服务都是无状态（不返回 session id），
+// 所以每次调用直接发请求；同时兼容 application/json 与 text/event-stream 两种响应。
+async function mcpRpc(url, method, params, signal, timeout) {
+  if (!/^https?:\/\//i.test(url)) throw new Error('MCP 地址必须是 http(s) URL');
 
   let upstream;
   try {
-    upstream = await fetch(joinUrl(exaBase, searchPath), {
+    upstream = await fetch(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Accept: 'application/json',
-        'x-api-key': env.EXA_API_KEY,
+        Accept: 'application/json, text/event-stream',
       },
-      body: JSON.stringify(searchPayload),
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: crypto.randomUUID(),
+        method,
+        params,
+      }),
+      redirect: 'manual',
+      signal: outboundSignal(signal, timeout),
     });
-  } catch (error) {
-    return json({ error: `无法连接 Exa：${error.message}` }, 502, request, env);
-  }
-
-  const text = await upstream.text();
-  let data;
-  try {
-    data = JSON.parse(text);
   } catch {
-    return json({ error: 'Invalid Exa response', raw: text.slice(0, 500) }, 502, request, env);
+    throw new Error('无法连接 MCP 服务或请求超时');
   }
 
   if (!upstream.ok) {
-    return json(
-      {
-        error: data?.error || data?.message || `Exa search failed with HTTP ${upstream.status}`,
-        upstreamStatus: upstream.status,
-      },
-      upstream.status,
-      request,
-      env,
-    );
+    await upstream.body?.cancel().catch(() => {});
+    throw new Error(`MCP 服务返回 HTTP ${upstream.status}`);
   }
-
-  const results = Array.isArray(data?.results)
-    ? data.results.map((item) => {
-        const highlights = Array.isArray(item?.highlights)
-          ? item.highlights.map((h) => String(h || '').trim()).filter(Boolean)
-          : [];
-        // 优先给模型「高亮片段」，没有再用整页正文
-        const text = highlights.length
-          ? highlights.join('\n…\n')
-          : String(item?.text || item?.summary || '');
-
-        return {
-          title: item?.title || item?.url || '未命名结果',
-          url: item?.url || '',
-          publishedDate: item?.publishedDate || null,
-          author: item?.author || null,
-          highlights,
-          text: truncateText(text, 2500),
-        };
-      })
-    : [];
-
-  return json({ query: searchPayload.query, results }, 200, request, env);
-}
-
-function normalizeSearchType(value, env) {
-  const allowed = ['instant', 'fast', 'auto', 'deep-lite', 'deep', 'deep-reasoning'];
-  const raw = String(value || '').trim();
-  if (allowed.includes(raw)) return raw;
-  const fallback = String(env.EXA_SEARCH_TYPE || 'auto').trim();
-  return allowed.includes(fallback) ? fallback : 'auto';
-}
-
-async function handleFetch(request, env) {
-  const authError = verifyAccessKey(request, env);
-  if (authError) return authError;
-
-  let body;
+  const contentType = upstream.headers.get('content-type') || '';
+  let text;
   try {
-    body = await request.json();
-  } catch {
-    return json({ error: 'Invalid JSON body' }, 400, request, env);
-  }
-
-  const url = String(body?.url || '').trim();
-  if (!/^https?:\/\//i.test(url)) {
-    return json({ error: 'url must be an http(s) URL' }, 400, request, env);
-  }
-
-  if (!env.EXA_API_KEY) {
-    return json({ error: 'Server EXA_API_KEY is not configured' }, 500, request, env);
-  }
-
-  const exaBase = normalizeBaseUrl(env.EXA_BASE_URL) || 'https://api.exa.ai';
-  const contentsPath = normalizePath(env.EXA_CONTENTS_PATH) || '/contents';
-  const maxChars = clampNumber(body?.maxCharacters, 500, 20000, 4000);
-
-  let upstream;
-  try {
-    upstream = await fetch(joinUrl(exaBase, contentsPath), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        'x-api-key': env.EXA_API_KEY,
-      },
-      body: JSON.stringify({ urls: [url], text: { maxCharacters: maxChars } }),
-    });
+    text = await new Response(limitBody(upstream, MAX_UPSTREAM_JSON_BYTES)).text();
   } catch (error) {
-    return json({ error: `无法连接 Exa：${error.message}` }, 502, request, env);
+    throw new Error(error instanceof BodyTooLargeError ? 'MCP 响应过大' : '读取 MCP 响应失败或超时');
   }
-
-  const text = await upstream.text();
   let data;
-  try {
-    data = JSON.parse(text);
-  } catch {
-    return json({ error: 'Invalid Exa response', raw: text.slice(0, 500) }, 502, request, env);
+
+  if (contentType.includes('text/event-stream')) {
+    const payload = text
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice(5).trim())
+      .filter(Boolean)
+      .pop();
+    try {
+      data = payload ? JSON.parse(payload) : null;
+    } catch {
+      data = null;
+    }
+  } else {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
+    }
   }
 
-  if (!upstream.ok) {
-    return json(
-      { error: data?.error || data?.message || `Exa contents failed with HTTP ${upstream.status}`, upstreamStatus: upstream.status },
-      upstream.status,
-      request,
-      env,
-    );
+  if (!data || typeof data !== 'object') {
+    throw new Error('MCP 响应无法解析');
+  }
+  if (data.error) {
+    throw new Error(`MCP 服务返回协议错误${Number.isInteger(data.error.code) ? ` (${data.error.code})` : ''}`);
   }
 
-  const item = Array.isArray(data?.results) ? data.results[0] : null;
+  return data.result;
+}
+
+async function handleMcpTools(request, env, headers) {
+  const servers = parseMcpServers(env);
+  if (!servers.length) {
+    return json({ enabled: false, tools: [] }, 200, headers);
+  }
+
+  const settled = await Promise.allSettled(
+    servers.map((server) => mcpRpc(server.url, 'tools/list', {}, request.signal, 5000)),
+  );
+
+  const tools = [];
+  const errors = [];
+
+  settled.forEach((entry, index) => {
+    const server = servers[index];
+    if (entry.status === 'fulfilled') {
+      const list = Array.isArray(entry.value?.tools) ? entry.value.tools : [];
+      list
+        .filter((tool) => tool && typeof tool.name === 'string' && tool.name.trim())
+        .forEach((tool) => {
+          tools.push({
+            server: server.id,
+            name: tool.name.trim(),
+            description: typeof tool.description === 'string' ? tool.description : '',
+            inputSchema:
+              tool.inputSchema && typeof tool.inputSchema === 'object'
+                ? tool.inputSchema
+                : { type: 'object', properties: {} },
+          });
+        });
+    } else {
+      errors.push({
+        server: server.id,
+        error: entry.reason?.message || String(entry.reason || 'tools/list 失败'),
+      });
+    }
+  });
+
   return json(
     {
-      url: item?.url || url,
-      title: item?.title || item?.url || url,
-      publishedDate: item?.publishedDate || null,
-      text: truncateText(item?.text || '', maxChars),
+      enabled: true,
+      tools,
+      ...(errors.length ? { errors } : {}),
     },
     200,
-    request,
-    env,
+    headers,
   );
 }
 
-function verifyAccessKey(request, env) {
-  const auth = request.headers.get('authorization') || '';
-  const expected = `Bearer ${env.ACCESS_KEY}`;
-
-  if (!env.ACCESS_KEY) {
-    return json({ error: 'Server ACCESS_KEY is not configured' }, 500, request, env);
+async function handleMcpCall(request, env, headers) {
+  const servers = parseMcpServers(env);
+  if (!servers.length) {
+    return json({ error: 'Server MCP_SERVERS is not configured' }, 500, headers);
   }
 
-  const provided = auth.replace(/^Bearer\s+/i, '').trim();
-  if (!provided || !timingSafeEqual(provided, String(env.ACCESS_KEY))) {
-    return json({ error: 'Unauthorized' }, 401, request, env);
+  let body;
+  try {
+    body = await readJson(request, MAX_MCP_BODY_BYTES);
+  } catch (error) {
+    if (error instanceof BodyTooLargeError) throw error;
+    return json({ error: 'Invalid JSON body' }, 400, headers);
   }
 
-  return null;
+  const serverId = String(body?.server || '').trim();
+  const server = serverId
+    ? servers.find((item) => item.id === serverId)
+    : servers.length === 1
+      ? servers[0]
+      : null;
+
+  if (!server) {
+    return json({ error: `未知的 MCP 服务：${serverId || '(未指定)'}` }, 400, headers);
+  }
+
+  const name = String(body?.name || '').trim();
+  if (!name) {
+    return json({ error: 'name is required' }, 400, headers);
+  }
+  const args = body?.arguments ?? {};
+  if (typeof args !== 'object' || Array.isArray(args)) {
+    return json({ error: 'arguments must be an object' }, 400, headers);
+  }
+
+  try {
+    const result = await mcpRpc(server.url, 'tools/call', { name, arguments: args }, request.signal, DEFAULT_MCP_TIMEOUT_MS);
+    const content = Array.isArray(result?.content) ? result.content : [];
+    const text = content
+      .map((item) => {
+        if (item?.type === 'text') return String(item.text || '');
+        try {
+          return JSON.stringify(item);
+        } catch {
+          return '';
+        }
+      })
+      .filter(Boolean)
+      .join('\n');
+
+    return json(
+      {
+        server: server.id,
+        name,
+        isError: Boolean(result?.isError),
+        text: truncateText(text, 20000),
+      },
+      200,
+      headers,
+    );
+  } catch (error) {
+    return json({ error: error?.message || 'MCP tools/call 失败' }, 502, headers);
+  }
 }
 
-function timingSafeEqual(a, b) {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i += 1) {
-    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  }
-  return diff === 0;
+async function verifyAccessKey(request, expected) {
+  const auth = request.headers.get('authorization') || '';
+  const match = /^Bearer[ \t]+([^\s]+)$/i.exec(auth);
+  if (!match) return false;
+  const encoder = new TextEncoder();
+  const [providedHash, expectedHash] = await Promise.all([
+    crypto.subtle.digest('SHA-256', encoder.encode(match[1])),
+    crypto.subtle.digest('SHA-256', encoder.encode(expected)),
+  ]);
+  return crypto.subtle.timingSafeEqual(providedHash, expectedHash);
 }
 
 function getMaxTokens(env) {
-  return clampNumber(env.MAX_TOKENS, 1, 128000, DEFAULT_MAX_TOKENS);
+  return clampNumber(env.MAX_TOKENS || DEFAULT_MAX_TOKENS, 1, 128000, DEFAULT_MAX_TOKENS);
 }
 
 function compareModelId(a, b) {
@@ -439,46 +497,100 @@ function clampNumber(value, min, max, fallback) {
   return Math.min(Math.max(Math.floor(num), min), max);
 }
 
-function normalizeBaseUrl(base) {
-  const value = String(base || '').trim();
-  if (!value) return '';
-  return value.replace(/\/+$/, '');
-}
-
-function normalizePath(path) {
-  const value = String(path || '').trim();
-  if (!value) return '';
-  return value.startsWith('/') ? value : `/${value}`;
-}
-
 function truncateText(text, max) {
   const value = String(text || '').trim();
   return value.length > max ? `${value.slice(0, max)}…` : value;
 }
 
-function joinUrl(base, path) {
-  return `${String(base || '').replace(/\/$/, '')}${path}`;
+// OPENAI_BASE_URL 常见写法有两种：https://host 和 https://host/v1。
+// 后者直接拼 /v1/models 会变成 /v1/v1/models（404 或 HTML 错误页），这里统一处理。
+function buildUpstreamUrl(base, path) {
+  const normalized = String(base || '').trim().replace(/\/+$/, '');
+  if (/\/v1$/i.test(normalized) && path.toLowerCase().startsWith('/v1/')) {
+    return `${normalized}${path.slice(3)}`;
+  }
+  return `${normalized}${path}`;
+}
+
+function upstreamHeaders(env, withJsonBody = false) {
+  const headers = {
+    Authorization: `Bearer ${env.OPENAI_API_KEY}`,
+    Accept: withJsonBody ? 'text/event-stream, application/json' : 'application/json',
+    'User-Agent': 'nekoai/0.1',
+  };
+  if (withJsonBody) headers['Content-Type'] = 'application/json';
+  return headers;
 }
 
 function corsHeaders(request, env) {
-  const origin = request?.headers?.get('origin');
-  const allowedOrigin = env.ALLOWED_ORIGIN || '*';
-  const finalOrigin = allowedOrigin === '*' ? '*' : origin || allowedOrigin;
-
-  return {
-    'Access-Control-Allow-Origin': finalOrigin,
+  const origin = request.headers.get('origin');
+  const allowedOrigin = String(env.ALLOWED_ORIGIN || '').trim() || '*';
+  const headers = {
     'Access-Control-Allow-Headers': 'Content-Type, Authorization',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     Vary: 'Origin',
   };
+  if (allowedOrigin === '*') headers['Access-Control-Allow-Origin'] = '*';
+  else if (origin === allowedOrigin) headers['Access-Control-Allow-Origin'] = origin;
+  return headers;
 }
 
-function json(data, status = 200, request, env) {
+function json(data, status, headers) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
-      ...corsHeaders(request, env),
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      ...headers,
     },
   });
+}
+
+function outboundSignal(signal, timeout) {
+  const deadline = AbortSignal.timeout(timeout);
+  return signal ? AbortSignal.any([signal, deadline]) : deadline;
+}
+
+// Also measure streamed/chunked bodies: Content-Length alone isn't sufficient.
+function limitBody(source, maxBytes) {
+  if (!source.body) return null;
+  const declaredLength = Number(source.headers.get('content-length'));
+  if (declaredLength > maxBytes) {
+    void source.body.cancel().catch(() => {});
+    throw new BodyTooLargeError();
+  }
+
+  let bytes = 0;
+  return source.body.pipeThrough(new TransformStream({
+    transform(chunk, controller) {
+      bytes += chunk.byteLength;
+      if (bytes > maxBytes) controller.error(new BodyTooLargeError());
+      else controller.enqueue(chunk);
+    },
+  }));
+}
+
+function readJson(source, maxBytes) {
+  return new Response(limitBody(source, maxBytes)).json();
+}
+
+async function upstreamError(upstream, endpoint, headers) {
+  const status = upstream.status;
+  const contentType = upstream.headers.get('content-type') || '';
+  let message = `Upstream ${endpoint} failed with HTTP ${status}`;
+  if (/application\/(?:json|[^;]+\+json)\b/i.test(contentType)) {
+    try {
+      const data = await readJson(upstream, MAX_UPSTREAM_ERROR_BYTES);
+      const detail = data?.error?.message ?? data?.error ?? data?.message;
+      if (typeof detail === 'string' && detail.trim()) message = detail.trim().slice(0, 500);
+    } catch {
+      // Keep the actual upstream status even if its error body can't be parsed.
+    }
+  } else {
+    await upstream.body?.cancel().catch(() => {});
+  }
+  const retryAfter = upstream.headers.get('retry-after');
+  return json({ error: message, upstreamStatus: status }, status >= 400 ? status : 502,
+    retryAfter ? { ...headers, 'Retry-After': retryAfter } : headers);
 }

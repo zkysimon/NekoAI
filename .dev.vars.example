@@ -6,7 +6,5 @@ MAX_TOKENS="8192"
 
 # Workers AI 绑定（文档转 Markdown）在 wrangler.jsonc 的 "ai" 字段配置，无需环境变量
 
-# Exa 联网搜索（后端调用，默认开启）
-EXA_BASE_URL="https://api.exa.ai"
-EXA_API_KEY="YOUR_EXA_API_KEY"
-EXA_SEARCH_PATH="/search"
+# 可选：远程 MCP 服务（JSON 字符串）。生产环境带凭据的地址请配置为 Worker secret。
+# MCP_SERVERS='["https://your-mcp-server.example.com/mcp","https://your-exa-mcp.example.com/mcp?token=xxxx"]'

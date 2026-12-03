@@ -1,3 +1,5 @@
+import { readChatStream } from './chat-stream.js';
+
 const STORAGE_KEY = 'nekoai.conversations';
 const ACCESS_KEY_STORAGE = 'nekoai.accessKey';
 const MODEL_STORAGE = 'nekoai.selectedModel';
@@ -11,6 +13,24 @@ const MAX_DOC_IMAGES = 12;
 const MAX_DOC_IMAGE_BYTES = 3 * 1024 * 1024;
 const MAX_PDF_PAGES = 10;
 const PDF_RENDER_SCALE = 1.6;
+const MAX_PDF_CANVAS_EDGE = 2048;
+const PDFJS_BASE_URL = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@6.5.438/';
+const ATTACHMENT_LIBRARIES = {
+  JSZip: [
+    'https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js',
+    'sha384-+mbV2IY1Zk/X1p/nWllGySJSUN8uMs+gUAN10Or95UBH0fpj6GfKgPmgC5EXieXG',
+  ],
+  mammoth: [
+    'https://cdn.jsdelivr.net/npm/mammoth@1.13.0/mammoth.browser.min.js',
+    'sha384-8NWE3bZDrmRI4IePMoQaEoLhAQ1MmRMJkdNgnGiHRFanTqsFKr0TmK6aSZvFJ/PO',
+  ],
+  XLSX: [
+    'https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js',
+    'sha384-EnyY0/GSHQGSxSgMwaIPzSESbqoOLSexfnSMN2AP+39Ckmn92stwABZynq1JyzdT',
+  ],
+};
+const attachmentScripts = new Map();
+let pdfLibrary;
 
 const state = {
   conversations: loadConversations(),
@@ -18,11 +38,13 @@ const state = {
   models: [],
   selectedModel: localStorage.getItem(MODEL_STORAGE) || '',
   sending: false,
+  abortController: null,
+  loadingAttachments: false,
   pendingAttachments: [],
   authenticated: false,
-  liveThinkTimer: null,
-  searchAvailable: true,
   conversionAvailable: true,
+  mcpTools: [],
+  mcpLoaded: false,
 };
 
 const loginScreenEl = document.getElementById('loginScreen');
@@ -47,6 +69,7 @@ const fileInputEl = document.getElementById('fileInput');
 const attachBtnEl = document.getElementById('attachBtn');
 const attachmentListEl = document.getElementById('attachmentList');
 const stopBtnEl = document.getElementById('stopBtn');
+const scrollBottomBtnEl = document.getElementById('scrollBottomBtn');
 const exportBtnEl = document.getElementById('exportBtn');
 const modalRootEl = document.getElementById('modalRoot');
 const modalBackdropEl = document.getElementById('modalBackdrop');
@@ -56,6 +79,11 @@ const modalTitleEl = document.getElementById('modalTitle');
 const modalBodyEl = document.getElementById('modalBody');
 const modalActionsEl = document.getElementById('modalActions');
 const toastRootEl = document.getElementById('toastRoot');
+
+// 上一次渲染的会话 id：用于区分「切换会话」和「同一会话流式更新」
+let lastRenderedConversationId = null;
+let pendingMessageFrame = null;
+const messageRows = new Map();
 
 function boot() {
   applyThemeByTime();
@@ -118,12 +146,12 @@ function bindEvents() {
 
     state.conversations = [];
     state.activeId = createConversation();
-    persistConversations();
+    const saved = persistConversations();
     renderConversationList();
     renderMessages();
     renderModelDropdown();
     focusComposer();
-    showToast('已清空全部会话', 'success');
+    if (saved) showToast('已清空全部会话', 'success');
   });
 
   modelDropdownButtonEl.addEventListener('click', () => {
@@ -149,18 +177,44 @@ function bindEvents() {
   });
 
 
+  attachBtnEl.addEventListener('click', () => fileInputEl.click());
+
   fileInputEl.addEventListener('change', async () => {
+    if (state.loadingAttachments || state.sending) return;
     const files = Array.from(fileInputEl.files || []);
+    if (!files.length) return;
     const accessKey = localStorage.getItem(ACCESS_KEY_STORAGE) || '';
-    await addPendingFiles(files, accessKey);
     fileInputEl.value = '';
+    state.loadingAttachments = true;
+    updateSendingState();
+    try {
+      await addPendingFiles(files, accessKey);
+    } finally {
+      state.loadingAttachments = false;
+      updateSendingState();
+    }
   });
 
   stopBtnEl.addEventListener('click', () => {
     if (state.abortController) {
+      stopBtnEl.disabled = true;
       state.abortController.abort();
     }
   });
+
+  scrollBottomBtnEl.addEventListener('click', () => {
+    scrollMessagesToBottom();
+  });
+
+  // 往上翻时浮出「回到底部」按钮
+  messagesEl.addEventListener('scroll', updateScrollBottomButton, { passive: true });
+  messagesEl.addEventListener('click', (event) => {
+    const button = event.target.closest('.copy-code-btn');
+    if (!button) return;
+    const code = button.previousElementSibling?.querySelector('code');
+    if (code) copyToClipboard(button, code.textContent);
+  });
+  window.addEventListener('resize', updateScrollBottomButton);
 
   exportBtnEl.addEventListener('click', () => {
     exportConversation();
@@ -181,7 +235,7 @@ function bindEvents() {
   });
 
   messageInputEl.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && !event.shiftKey) {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       chatFormEl.requestSubmit();
     }
@@ -189,7 +243,7 @@ function bindEvents() {
 
   chatFormEl.addEventListener('submit', async (event) => {
     event.preventDefault();
-    if (state.sending) return;
+    if (state.sending || state.loadingAttachments) return;
 
     const text = messageInputEl.value.trim();
     if (!text && !state.pendingAttachments.length) return;
@@ -230,6 +284,7 @@ function bindEvents() {
     }
 
     const conversation = getActiveConversation();
+    if (!conversation || state.sending || state.loadingAttachments) return;
     conversation.updatedAt = Date.now();
     conversation.model = model;
 
@@ -242,6 +297,7 @@ function bindEvents() {
         type: item.type,
         size: item.size,
         kind: item.kind,
+        imageCount: item.images.length,
       })),
     };
 
@@ -259,25 +315,7 @@ function bindEvents() {
     renderAttachments();
     messageInputEl.value = '';
     autoResizeTextarea();
-    state.sending = true;
-    updateSendingState();
-    persistConversations();
-    renderConversationList();
-    renderMessages();
-
-    try {
-      await sendChat(accessKey, model, conversation, assistantMessage, pendingAttachments, text);
-    } catch (error) {
-      assistantMessage.content = `请求失败：${error.message}`;
-    } finally {
-      state.sending = false;
-      updateSendingState();
-      conversation.updatedAt = Date.now();
-      persistConversations();
-      renderConversationList();
-      renderMessages();
-      focusComposer();
-    }
+    await generateReply(accessKey, model, conversation, assistantMessage, pendingAttachments);
   });
 }
 
@@ -330,6 +368,8 @@ function showLogin() {
 function showApp() {
   loginScreenEl.classList.add('hidden');
   appShellEl.classList.remove('hidden');
+  // 登录/进入后默认贴底，避免长会话停在最上面（尤其手机端）
+  scrollMessagesToBottom();
 }
 
 function closeMobileSidebar() {
@@ -349,10 +389,11 @@ async function refreshServerConfig(key) {
     });
     if (!response.ok) return;
     const data = await response.json().catch(() => ({}));
-    state.searchAvailable = Boolean(data?.search?.enabled);
     if (data?.documentConversion) {
       state.conversionAvailable = Boolean(data.documentConversion.enabled);
     }
+    if (data?.mcp?.enabled === false) state.mcpLoaded = true;
+    else ensureMcpTools(key);
   } catch {
     // 配置读取失败时保持默认可用
   }
@@ -411,12 +452,15 @@ async function addPendingFiles(files, accessKey) {
     }
 
     const kind = getAttachmentKind(file);
+    let dataUrl = '';
     let parsedText = null;
     let parseError = null;
     let images = [];
 
     try {
-      if (kind === 'archive') {
+      if (kind === 'image') {
+        dataUrl = await readFileAsDataURL(file);
+      } else if (kind === 'archive') {
         parsedText = await extractArchiveText(file);
       } else if (kind === 'docx' || kind === 'xlsx' || kind === 'pptx') {
         const result = await extractOfficeContent(file, kind);
@@ -429,15 +473,13 @@ async function addPendingFiles(files, accessKey) {
       } else if (kind === 'document') {
         parsedText = await extractServerDocument(file, accessKey);
       } else if (kind === 'text') {
-        parsedText = await readFileAsText(file);
+        parsedText = await file.text();
       }
     } catch (err) {
       parseError = err.message || String(err);
       console.warn('附件解析失败', file.name, err);
     }
 
-    const dataUrl = await readFileAsDataURL(file);
-    const base64 = dataUrl.split(',')[1] || '';
     state.pendingAttachments.push({
       id: crypto.randomUUID(),
       name: file.name,
@@ -445,7 +487,6 @@ async function addPendingFiles(files, accessKey) {
       size: file.size,
       kind,
       dataUrl,
-      base64,
       parsedText,
       parseError,
       images,
@@ -455,18 +496,45 @@ async function addPendingFiles(files, accessKey) {
   renderAttachments();
 }
 
+// 仅在对应类型首次上传时下载；失败不缓存，下一次选择文件可以重试。
+function loadAttachmentScript(name) {
+  if (window[name]) return Promise.resolve(window[name]);
+  if (!attachmentScripts.has(name)) {
+    const [url, integrity] = ATTACHMENT_LIBRARIES[name];
+    const loading = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = url;
+      script.integrity = integrity;
+      script.crossOrigin = 'anonymous';
+      script.onload = () => window[name] ? resolve(window[name]) : reject(new Error(`解析组件不可用：${name}`));
+      script.onerror = () => {
+        script.remove();
+        reject(new Error(`无法加载解析组件：${name}`));
+      };
+      document.head.appendChild(script);
+    }).catch((error) => {
+      attachmentScripts.delete(name);
+      throw error;
+    });
+    attachmentScripts.set(name, loading);
+  }
+  return attachmentScripts.get(name);
+}
+
 async function extractOfficeContent(file, kind) {
-  const arrayBuffer = await readFileAsArrayBuffer(file);
+  const arrayBuffer = await file.arrayBuffer();
 
   if (kind === 'docx') {
+    const mammoth = await loadAttachmentScript('mammoth');
     const result = await mammoth.extractRawText({ arrayBuffer });
     const images = await extractZipImages(arrayBuffer, /^word\/media\//i);
     return { text: (result.value || '').trim() || null, images };
   }
 
   if (kind === 'xlsx') {
+    const xlsx = await loadAttachmentScript('XLSX');
     return {
-      text: extractSpreadsheetText(arrayBuffer),
+      text: extractSpreadsheetText(xlsx, arrayBuffer),
       images: await extractZipImages(arrayBuffer, /^xl\/media\//i),
     };
   }
@@ -480,11 +548,11 @@ async function extractOfficeContent(file, kind) {
   return { text: null, images: [] };
 }
 
-function extractSpreadsheetText(arrayBuffer) {
-  const workbook = XLSX.read(arrayBuffer, { type: 'array' });
+function extractSpreadsheetText(xlsx, arrayBuffer) {
+  const workbook = xlsx.read(arrayBuffer, { type: 'array' });
   const chunks = [];
   workbook.SheetNames.forEach((sheetName) => {
-    const csv = XLSX.utils.sheet_to_csv(workbook.Sheets[sheetName]);
+    const csv = xlsx.utils.sheet_to_csv(workbook.Sheets[sheetName]);
     if (csv.trim()) chunks.push(`## Sheet: ${sheetName}\n${csv}`);
   });
   return chunks.join('\n\n').trim() || null;
@@ -492,6 +560,7 @@ function extractSpreadsheetText(arrayBuffer) {
 
 // 提取 pptx 文字，并按「第几页用了哪张图」返回媒体文件顺序
 async function extractPptxContent(arrayBuffer) {
+  const JSZip = await loadAttachmentScript('JSZip');
   const zip = await JSZip.loadAsync(arrayBuffer);
   const slidePaths = Object.keys(zip.files)
     .filter((name) => /^ppt\/slides\/slide\d+\.xml$/i.test(name))
@@ -526,10 +595,9 @@ async function extractPptxContent(arrayBuffer) {
 
 // 按顺序提取 zip 里的图片并转成 data URL（带数量与体积上限）
 async function extractZipImages(arrayBuffer, pattern, order = []) {
-  if (typeof JSZip === 'undefined') return [];
-
   let zip;
   try {
+    const JSZip = await loadAttachmentScript('JSZip');
     zip = await JSZip.loadAsync(arrayBuffer);
   } catch {
     return [];
@@ -600,7 +668,7 @@ function slideNumber(path) {
 }
 
 async function extractArchiveText(file) {
-  const arrayBuffer = await readFileAsArrayBuffer(file);
+  const [JSZip, arrayBuffer] = await Promise.all([loadAttachmentScript('JSZip'), file.arrayBuffer()]);
   const zip = await JSZip.loadAsync(arrayBuffer);
   const entries = Object.values(zip.files).filter((entry) => !entry.dir);
 
@@ -636,45 +704,56 @@ async function extractArchiveText(file) {
 }
 
 async function extractPdfContent(file) {
-  const arrayBuffer = await readFileAsArrayBuffer(file);
-  const pdfjsLib = window['pdfjs-dist/build/pdf'];
-  pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
-  const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+  pdfLibrary ??= import(`${PDFJS_BASE_URL}legacy/build/pdf.min.mjs`).catch((error) => {
+    pdfLibrary = null;
+    throw error;
+  });
+  const [pdfjs, arrayBuffer] = await Promise.all([pdfLibrary, file.arrayBuffer()]);
+  pdfjs.GlobalWorkerOptions.workerSrc = `${PDFJS_BASE_URL}legacy/build/pdf.worker.min.mjs`;
+  const task = pdfjs.getDocument({
+    data: arrayBuffer,
+    cMapUrl: `${PDFJS_BASE_URL}cmaps/`,
+    standardFontDataUrl: `${PDFJS_BASE_URL}standard_fonts/`,
+    wasmUrl: `${PDFJS_BASE_URL}wasm/`,
+  });
 
-  const pageTexts = [];
-  const images = [];
-  const renderPages = Math.min(pdf.numPages, MAX_PDF_PAGES);
+  try {
+    const pdf = await task.promise;
+    const pageTexts = [];
+    const images = [];
+    const renderPages = Math.min(pdf.numPages, MAX_PDF_PAGES);
 
-  for (let i = 1; i <= pdf.numPages; i += 1) {
-    const page = await pdf.getPage(i);
-    const textContent = await page.getTextContent();
-    const pageText = textContent.items.map((item) => item.str).join(' ');
-    if (pageText.trim()) pageTexts.push(`[第 ${i} 页]\n${pageText}`);
+    for (let i = 1; i <= pdf.numPages; i += 1) {
+      const page = await pdf.getPage(i);
+      const textContent = await page.getTextContent();
+      const pageText = textContent.items.map((item) => item.str).join(' ');
+      if (pageText.trim()) pageTexts.push(`[第 ${i} 页]\n${pageText}`);
 
-    if (i <= renderPages) {
-      try {
-        const viewport = page.getViewport({ scale: PDF_RENDER_SCALE });
+      if (i <= renderPages) {
         const canvas = document.createElement('canvas');
-        canvas.width = Math.ceil(viewport.width);
-        canvas.height = Math.ceil(viewport.height);
-        const context = canvas.getContext('2d');
-        context.fillStyle = '#ffffff';
-        context.fillRect(0, 0, canvas.width, canvas.height);
-        await page.render({ canvasContext: context, viewport }).promise;
-        const dataUrl = canvasToDataUrl(canvas);
-        if (dataUrl) images.push({ name: `page-${i}.jpg`, dataUrl });
-        canvas.width = 0;
-        canvas.height = 0;
-      } catch (err) {
-        console.warn(`PDF 第 ${i} 页渲染失败`, err);
+        try {
+          const size = page.getViewport({ scale: 1 });
+          const scale = Math.min(PDF_RENDER_SCALE, MAX_PDF_CANVAS_EDGE / Math.max(size.width, size.height));
+          const viewport = page.getViewport({ scale });
+          canvas.width = Math.ceil(viewport.width);
+          canvas.height = Math.ceil(viewport.height);
+          const context = canvas.getContext('2d');
+          await page.render({ canvas, canvasContext: context, viewport }).promise;
+          const dataUrl = canvasToDataUrl(canvas);
+          if (dataUrl) images.push({ name: `page-${i}.jpg`, dataUrl });
+        } catch (err) {
+          console.warn(`PDF 第 ${i} 页渲染失败`, err);
+        } finally {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
       }
+      page.cleanup();
     }
+    return { text: pageTexts.join('\n\n').trim() || null, images };
+  } finally {
+    await task.destroy();
   }
-
-  return {
-    text: pageTexts.join('\n\n').trim() || null,
-    images,
-  };
 }
 
 async function extractServerDocument(file, accessKey) {
@@ -725,23 +804,6 @@ function xmlToText(xml) {
     .join('\n');
 }
 
-function readFileAsText(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(new Error(`读取文件失败：${file.name}`));
-    reader.readAsText(file);
-  });
-}
-function readFileAsArrayBuffer(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result);
-    reader.onerror = () => reject(new Error(`读取文件失败：${file.name}`));
-    reader.readAsArrayBuffer(file);
-  });
-}
-
 function renderAttachments() {
   attachmentListEl.innerHTML = '';
   if (!state.pendingAttachments.length) return;
@@ -773,103 +835,156 @@ function renderAttachments() {
 const MAX_AGENT_ROUNDS = 4;
 const MAX_TOOL_RESULT_CHARS = 8000;
 const MAX_CALLS_PER_ROUND = 2;
-const MAX_SEARCHES_PER_MESSAGE = 4;
-const MAX_FETCHES_PER_MESSAGE = 4;
+const MAX_MCP_CALLS_PER_MESSAGE = 6;
+const MCP_TOOL_PREFIX = 'mcp__';
 
 function buildToolSpecs() {
-  return [
-    {
-      type: 'function',
-      function: {
-        name: 'web_search',
-        description:
-          '联网搜索最新信息。只在问题确实依赖实时或近期数据时调用（新闻、天气、股价、比分、价格、最新版本、最近发生的事件、具体人物近况等）。' +
-          '写作、翻译、代码、算法、数学计算、常识、闲聊、解释概念等请直接用你的知识回答，不要调用此工具。' +
-          '调用前先想清楚是否真的需要联网；同一问题最多搜 3 次，换个措辞的相同查询不算新查询。',
-        parameters: {
-          type: 'object',
-          properties: { query: { type: 'string', description: '搜索关键词，尽量具体' } },
-          required: ['query'],
-        },
-      },
+  return state.mcpTools.map((tool) => ({
+    type: 'function',
+    function: {
+      name: `${MCP_TOOL_PREFIX}${tool.server}__${tool.name}`,
+      description: tool.description || `MCP 工具：${tool.server}/${tool.name}`,
+      parameters: normalizeMcpSchema(tool.inputSchema),
     },
-    {
-      type: 'function',
-      function: {
-        name: 'web_fetch',
-        description:
-          '抓取指定网址的正文内容，用于阅读搜索结果中的具体页面。仅在摘要信息不足时使用，' +
-          '同一网址不要重复抓取，最多抓 3 个页面。',
-        parameters: {
-          type: 'object',
-          properties: { url: { type: 'string', description: '要抓取的 http(s) 网址' } },
-          required: ['url'],
-        },
-      },
-    },
-  ];
+  }));
 }
 
-async function sendChat(accessKey, model, conversation, assistantMessage, attachments, userText = '') {
-  ensureTrace(assistantMessage);
-  const toolsAvailable = state.searchAvailable !== false;
-  const messages = buildChatPayload(model, conversation, assistantMessage, attachments).messages;
-  const usedQueries = new Set();
-  const usedUrls = new Set();
+function normalizeMcpSchema(schema) {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
+    return { type: 'object', properties: {} };
+  }
 
-  // 先做一次兜底搜索：即使模型不会调用工具，也能拿到实时资料
-  if (toolsAvailable && shouldSearchQuery(userText) && !attachments.length) {
-    const query = userText.trim().slice(0, 200);
-    const step = startStep(assistantMessage, { type: 'search', query });
+  let cloned;
+  try {
+    cloned = JSON.parse(JSON.stringify(schema));
+  } catch {
+    return { type: 'object', properties: {} };
+  }
+
+  delete cloned.$schema;
+  if (!cloned.type) cloned.type = 'object';
+  if (!cloned.properties || typeof cloned.properties !== 'object') cloned.properties = {};
+  return cloned;
+}
+
+function parseMcpToolName(fullName) {
+  const value = String(fullName || '');
+  if (!value.startsWith(MCP_TOOL_PREFIX)) return null;
+  const rest = value.slice(MCP_TOOL_PREFIX.length);
+  const separator = rest.indexOf('__');
+  if (separator <= 0 || separator + 2 >= rest.length) return null;
+  return { server: rest.slice(0, separator), name: rest.slice(separator + 2) };
+}
+
+function formatMcpArgs(args) {
+  if (!args || typeof args !== 'object') return '';
+  return Object.entries(args)
+    .map(([key, value]) => `${key}=${typeof value === 'string' ? value : JSON.stringify(value)}`)
+    .join(', ')
+    .slice(0, 200);
+}
+
+let mcpToolsPromise = null;
+
+// MCP 工具列表只在页面生命周期内拉取一次；失败也静默降级，不影响普通聊天。
+function ensureMcpTools(accessKey) {
+  if (state.mcpLoaded) return Promise.resolve(state.mcpTools);
+  if (!mcpToolsPromise) {
+    mcpToolsPromise = (async () => {
+      try {
+        const response = await fetch(`${API_BASE_URL}/api/mcp/tools`, {
+          headers: { Authorization: `Bearer ${accessKey}` },
+          signal: AbortSignal.timeout(6000),
+        });
+        if (response.ok) {
+          const data = await response.json().catch(() => ({}));
+          state.mcpTools = (Array.isArray(data?.tools) ? data.tools : []).filter(
+            (tool) => tool && typeof tool.name === 'string' && tool.name.trim(),
+          );
+        }
+      } catch {
+        // MCP 不可用时跳过
+      } finally {
+        state.mcpLoaded = true;
+      }
+      return state.mcpTools;
+    })();
+  }
+  return mcpToolsPromise;
+}
+
+async function waitForMcpTools(accessKey, signal) {
+  signal.throwIfAborted();
+  // 只停止本次等待，不取消登录时共享的工具发现请求。
+  let onAbort;
+  const stopped = new Promise((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([ensureMcpTools(accessKey), stopped]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
+async function generateReply(accessKey, model, conversation, assistantMessage, attachments) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  state.abortController = controller;
+  state.sending = true;
+  stopBtnEl.disabled = false;
+  updateSendingState();
+  persistConversations();
+  renderConversationList();
+  renderMessages(true);
+
+  try {
+    const tools = await waitForMcpTools(accessKey, signal);
+    const messages = buildChatMessages(conversation, assistantMessage, attachments);
+    const finishReason = await streamAgent(accessKey, model, messages, assistantMessage, tools.length > 0, signal);
+    finalizeAssistant(assistantMessage, finishReason);
+  } catch (error) {
+    const status = signal.aborted ? 'stopped' : 'error';
+    closeRunningActivities(assistantMessage, status);
+    assistantMessage.generationStatus = status;
+    if (status === 'error') assistantMessage.generationError = error?.message || '未知错误';
+  } finally {
+    state.abortController = null;
+    state.sending = false;
+    if (pendingMessageFrame !== null) cancelAnimationFrame(pendingMessageFrame);
+    pendingMessageFrame = null;
+    updateSendingState();
+    conversation.updatedAt = Date.now();
+    persistConversations();
+    renderConversationList();
     renderMessages();
+  }
+}
 
+async function streamAgent(accessKey, model, messages, assistantMessage, toolsEnabled, signal) {
+  const usedMcpCalls = new Set();
+
+  async function runRound(toolChoice) {
     try {
-      const search = await runWebSearch(accessKey, query);
-      const results = Array.isArray(search?.results) ? search.results : [];
-      finishStep(step, 'done', { results });
-      assistantMessage.sources = results;
-      usedQueries.add(query.toLowerCase().replace(/\s+/g, ' '));
+      return await streamRound(accessKey, model, messages, assistantMessage, toolsEnabled, signal, toolChoice);
     } catch (error) {
-      finishStep(step, 'error', { error: error.message || '联网搜索失败' });
-    }
-    renderMessages();
-
-    if (assistantMessage.sources?.length) {
-      messages.unshift({ role: 'system', content: buildSearchSystemPrompt(assistantMessage.sources) });
-      messages.unshift({
-        role: 'system',
-        content:
-          '你能使用 web_search / web_fetch 工具。只在问题确实需要实时数据时才调用；写作、翻译、代码、算法、数学、常识等请直接回答，不要联网。' +
-          '收到工具结果后应尽快给出最终回答，不要反复搜索相同内容。',
-      });
+      signal.throwIfAborted();
+      if (!toolsEnabled || !error.toolOptionsRejected) throw error;
+      toolsEnabled = false;
+      return await streamRound(accessKey, model, messages, assistantMessage, false, signal);
     }
   }
 
-  await streamAgent(accessKey, model, messages, assistantMessage, toolsAvailable, usedQueries, usedUrls);
-  finishAssistant(assistantMessage);
-}
-
-async function streamAgent(accessKey, model, messages, assistantMessage, toolsAvailable, usedQueries, usedUrls) {
-  let toolsEnabled = toolsAvailable;
-
   for (let round = 0; round < MAX_AGENT_ROUNDS; round += 1) {
-    let result;
-    try {
-      result = await streamRound(accessKey, model, messages, assistantMessage, toolsEnabled);
-    } catch (error) {
-      if (toolsEnabled) {
-        toolsEnabled = false;
-        result = await streamRound(accessKey, model, messages, assistantMessage, false);
-      } else {
-        throw error;
-      }
+    const result = await runRound();
+    signal.throwIfAborted();
+
+    if (!toolsEnabled || !result.toolCalls.length) {
+      return result.finishReason;
     }
 
-    if (!result.toolCalls.length) {
-      assistantMessage.content = result.content;
-      return;
-    }
-
+    assistantMessage.content = '';
     if (result.content.trim()) {
       const note = startStep(assistantMessage, { type: 'note' });
       finishStep(note, 'done', { text: result.content.trim() });
@@ -890,9 +1005,19 @@ async function streamAgent(accessKey, model, messages, assistantMessage, toolsAv
     });
 
     for (const call of normalized) {
-      const plan = planToolCall(call, usedQueries, usedUrls);
+      signal.throwIfAborted();
+      const plan = planToolCall(call, usedMcpCalls);
 
-      // 重复的查询/网址直接跳过，把结果换成提示，避免无意义地反复搜索
+      // 未知工具直接返回错误，避免把模型幻觉出来的工具名发给 MCP
+      if (plan.error) {
+        const step = startStep(assistantMessage, stepFromToolCall(call));
+        finishStep(step, 'error', { error: plan.error });
+        messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify({ error: plan.error }) });
+        scheduleMessageUpdate(assistantMessage);
+        continue;
+      }
+
+      // 重复的调用直接跳过，把结果换成提示，避免无意义地反复执行
       if (plan.duplicate) {
         messages.push({
           role: 'tool',
@@ -905,31 +1030,28 @@ async function streamAgent(accessKey, model, messages, assistantMessage, toolsAv
         const step = startStep(assistantMessage, stepFromToolCall(call));
         finishStep(step, 'error', { error: plan.reason });
         messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify({ error: plan.reason }) });
-        renderMessages();
+        scheduleMessageUpdate(assistantMessage);
         continue;
       }
 
       const step = startStep(assistantMessage, stepFromToolCall(call));
-      renderMessages();
+      scheduleMessageUpdate(assistantMessage);
 
       let output;
       try {
-        output = await executeTool(accessKey, call);
+        output = await executeTool(accessKey, call, signal);
+        signal.throwIfAborted();
         finishStep(step, output.error ? 'error' : 'done', output);
-        if (!output.error) {
-          if (plan.kind === 'fetch') usedUrls.add(plan.key);
-          else usedQueries.add(plan.key);
-        } else if (plan.kind === 'search') {
-          // 失败的查询也记下来，避免重试同样的词
-          usedQueries.add(plan.key);
-        }
       } catch (error) {
+        signal.throwIfAborted();
         output = { error: error.message || '工具调用失败', content: JSON.stringify({ error: error.message || '工具调用失败' }) };
         finishStep(step, 'error', output);
       }
+      // 成功或失败都记下来，避免对同一个调用反复重试
+      usedMcpCalls.add(plan.key);
 
       messages.push({ role: 'tool', tool_call_id: call.id, content: output.content });
-      renderMessages();
+      scheduleMessageUpdate(assistantMessage);
     }
 
     // 最后一轮之前提醒模型收尾，避免无限调用工具
@@ -940,183 +1062,97 @@ async function streamAgent(accessKey, model, messages, assistantMessage, toolsAv
 
   // 达到轮次上限仍未给答案：明确要求模型基于已获取资料直接给出结论
   messages.push({ role: 'system', content: '已经收集到足够资料，请立刻基于上述结果用文字给出最终回答，不要再调用任何工具。' });
-  try {
-    const final = await streamRound(accessKey, model, messages, assistantMessage, true, 'none');
-    if (String(final.content || '').trim()) {
-      assistantMessage.content = final.content;
-    }
-  } catch {
-    // 忽略收尾失败
-  }
+  const final = await runRound('none');
+  signal.throwIfAborted();
   if (!String(assistantMessage.content || '').trim()) {
     assistantMessage.content = '（工具调用次数达到上限，未能生成最终回答。）';
   }
+  return final.finishReason;
 }
 
-function shouldSearchQuery(text) {
-  const value = String(text || '').trim();
-  if (value.length < 4) return false;
-
-  // 纯寒暄/闲聊不需要联网
-  if (/^(你好|您好|hi|hello|hey|嗨|哈喽|在吗|谢谢|感谢|thanks|thank you|再见|bye)[!！。.~～\s]*$/i.test(value)) {
-    return false;
-  }
-
-  // 写作/翻译/代码/数学等本地即可完成的请求，不必联网
-  const skipPatterns = [
-    /^(帮我|请|帮忙)?(写|改写|润色|翻译|总结下面|解释这段|实现|生成)(一[个下段遍篇])?(代码|函数|脚本|算法|正则|sql|python|javascript|typescript|java|c\+\+|golang|rust|html|css|组件)?/i,
-    /(冒泡排序|快速排序|二叉树|链表|动态规划|递归|算法题|报错|debug|堆栈)/i,
-    /^(翻译|把.+(翻译|译)成)/i,
-    /^\s*[\d\s+\-*/()=<>.,]+$/, // 纯算式
-  ];
-  if (skipPatterns.some((re) => re.test(value))) return false;
-
-  return true;
-}
-
-function planToolCall(call, usedQueries, usedUrls) {
+function planToolCall(call, usedMcpCalls) {
   const args = parseToolArguments(call.arguments);
+  const parsed = parseMcpToolName(call.name);
 
-  if (call.name === 'web_fetch') {
-    const url = String(args.url || '').trim();
-    const key = url.toLowerCase().replace(/\/+$/, '');
-    if (!url) return { kind: 'fetch', key, error: 'url 无效' };
-    if (usedUrls.has(key)) return { duplicate: true, reason: '该网址已经抓取过，请改用其他来源或直接给出结论。' };
-    if (usedUrls.size >= MAX_FETCHES_PER_MESSAGE) {
-      return { kind: 'fetch', key, limitReached: true, reason: `本次回答最多抓取 ${MAX_FETCHES_PER_MESSAGE} 个网页，请基于已有资料作答。` };
-    }
-    return { kind: 'fetch', key };
+  if (!parsed || !state.mcpTools.some((tool) => tool.server === parsed.server && tool.name === parsed.name)) {
+    return { kind: 'unknown', key: call.name, error: `未知工具：${call.name}` };
   }
 
-  const query = String(args.query || '').trim();
-  const key = query.toLowerCase().replace(/\s+/g, ' ');
-  if (!query) return { kind: 'search', key, error: 'query 为空' };
-  if (usedQueries.has(key)) return { duplicate: true, reason: '这个关键词已经搜索过，请换个角度，或直接基于已有结果作答。' };
-  if (usedQueries.size >= MAX_SEARCHES_PER_MESSAGE) {
-    return { kind: 'search', key, limitReached: true, reason: `本次回答最多搜索 ${MAX_SEARCHES_PER_MESSAGE} 次，请基于已有资料作答。` };
+  const key = `${parsed.server}:${parsed.name}:${JSON.stringify(args)}`;
+  if (usedMcpCalls.has(key)) {
+    return {
+      kind: 'mcp',
+      key,
+      server: parsed.server,
+      name: parsed.name,
+      duplicate: true,
+      reason: '相同的 MCP 工具调用已经执行过，请直接基于已有结果作答。',
+    };
   }
-  return { kind: 'search', key };
+  if (usedMcpCalls.size >= MAX_MCP_CALLS_PER_MESSAGE) {
+    return {
+      kind: 'mcp',
+      key,
+      server: parsed.server,
+      name: parsed.name,
+      limitReached: true,
+      reason: `本次回答最多调用 ${MAX_MCP_CALLS_PER_MESSAGE} 次 MCP 工具，请基于已有结果作答。`,
+    };
+  }
+  return { kind: 'mcp', key, server: parsed.server, name: parsed.name };
 }
 
-async function streamRound(accessKey, model, messages, assistantMessage, toolsEnabled, toolChoice) {
+async function streamRound(accessKey, model, messages, assistantMessage, toolsEnabled, signal, toolChoice) {
   const body = { model, stream: true, messages };
   if (toolsEnabled) {
     body.tools = buildToolSpecs();
     if (toolChoice) body.tool_choice = toolChoice;
   }
 
-  state.abortController = new AbortController();
-  const signal = state.abortController.signal;
-
-  let response;
-  try {
-    response = await fetch(`${API_BASE_URL}/api/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessKey}` },
-      body: JSON.stringify(body),
-      signal,
-    });
-  } catch (err) {
-    if (err.name === 'AbortError') throw err;
-    throw err;
-  }
+  const response = await fetch(`${API_BASE_URL}/api/chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessKey}` },
+    body: JSON.stringify(body),
+    signal,
+  });
 
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
-    throw new Error(data.error || `HTTP ${response.status}`);
+    const error = new Error(data.error || `HTTP ${response.status}`);
+    error.toolOptionsRejected = [400, 422].includes(response.status) && /\btools?\b|tool_(?:choice|calls)|function calling|工具/i.test(error.message);
+    throw error;
   }
 
   const contentType = response.headers.get('content-type') || '';
   if (!contentType.includes('text/event-stream')) {
     const data = await response.json();
     const message = data?.choices?.[0]?.message || {};
-    if (typeof message.reasoning_content === 'string' && message.reasoning_content) {
-      pushReasoning(assistantMessage, message.reasoning_content);
-    }
+    const reasoning = message.reasoning_content ?? message.reasoning;
+    if (typeof reasoning === 'string' && reasoning) pushReasoning(assistantMessage, reasoning);
+    closeReasoningStep(assistantMessage);
+    assistantMessage.content = extractAssistantText(data);
     const calls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
-    return { content: extractAssistantText(data), toolCalls: calls, finishReason: data?.choices?.[0]?.finish_reason || '' };
+    scheduleMessageUpdate(assistantMessage);
+    return { content: assistantMessage.content, toolCalls: calls, finishReason: data?.choices?.[0]?.finish_reason || '' };
   }
 
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let content = '';
-  let finishReason = '';
-  const toolCalls = {};
-  let anonToolIndex = 0;
-
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-
-      buffer += decoder.decode(value, { stream: true });
-      const parts = buffer.split('\n\n');
-      buffer = parts.pop() || '';
-
-      for (const part of parts) {
-        for (const line of part.split('\n')) {
-          if (!line.startsWith('data:')) continue;
-          const data = line.slice(5).trim();
-          if (!data || data === '[DONE]') continue;
-
-          try {
-            const json = JSON.parse(data);
-            const choice = json.choices?.[0];
-            if (choice?.finish_reason) finishReason = choice.finish_reason;
-            const delta = choice?.delta;
-            if (!delta) continue;
-
-            const reasoning = delta.reasoning_content ?? delta.reasoning;
-            if (typeof reasoning === 'string' && reasoning) {
-              pushReasoning(assistantMessage, reasoning);
-              renderMessages();
-            }
-
-            if (typeof delta.content === 'string' && delta.content) {
-              content += delta.content;
-            } else if (Array.isArray(delta.content)) {
-              content += delta.content.map((item) => item?.text || '').join('');
-            }
-
-            if (Array.isArray(delta.tool_calls)) {
-              delta.tool_calls.forEach((call, position) => {
-                // 没有 index 字段时按位置区分，避免多个并行调用被拼成一个
-                let index;
-                if (Number.isInteger(call.index)) {
-                  index = call.index;
-                } else if (call.id && call.function?.name) {
-                  index = anonToolIndex++;
-                } else {
-                  index = anonToolIndex - 1;
-                }
-                if (index < 0) index = 0;
-
-                toolCalls[index] = toolCalls[index] || { id: '', name: '', arguments: '' };
-                if (call.id) toolCalls[index].id = call.id;
-                if (call.function?.name) toolCalls[index].name = call.function.name;
-                if (call.function?.arguments) toolCalls[index].arguments += call.function.arguments;
-                void position;
-              });
-            }
-          } catch {
-            // ignore invalid chunk
-          }
-        }
-      }
-    }
-  } catch (err) {
-    if (err.name === 'AbortError') {
-      closeRunningActivities(assistantMessage, 'stopped');
-      throw err;
-    }
-    throw err;
-  } finally {
-    state.abortController = null;
-  }
-
+  const result = await readChatStream(response.body, {
+    onText(content) {
+      closeReasoningStep(assistantMessage);
+      assistantMessage.content = content;
+      scheduleMessageUpdate(assistantMessage);
+    },
+    onReasoning(chunk) {
+      pushReasoning(assistantMessage, chunk);
+      scheduleMessageUpdate(assistantMessage);
+    },
+  });
   closeReasoningStep(assistantMessage);
-  return { content, toolCalls: Object.values(toolCalls), finishReason };
+  scheduleMessageUpdate(assistantMessage);
+  if (result.toolCalls.length && !result.completed && !result.finishReason) {
+    throw new Error('上游工具调用未完整返回，请重试。');
+  }
+  return result;
 }
 
 function normalizeToolCall(call, index) {
@@ -1170,56 +1206,42 @@ function parseToolArguments(raw) {
 
 function stepFromToolCall(call) {
   const args = parseToolArguments(call.arguments);
-
-  if (call.name === 'web_fetch') {
-    return { type: 'fetch', url: args.url || '', label: '抓取网页' };
-  }
-  return { type: 'search', query: args.query || '', label: '联网搜索' };
-}
-
-async function executeTool(accessKey, call) {
-  const args = parseToolArguments(call.arguments);
-
-  if (call.name === 'web_fetch') {
-    const url = String(args.url || '').trim();
-    if (!/^https?:\/\//i.test(url)) {
-      return { error: 'url 无效', content: JSON.stringify({ error: 'url 无效' }) };
-    }
-    const data = await runWebFetch(accessKey, url);
-    const text = String(data.text || '').slice(0, MAX_TOOL_RESULT_CHARS);
-    return {
-      title: data.title || url,
-      url,
-      excerpt: text.slice(0, 2000),
-      content: JSON.stringify({ url, title: data.title || url, text }),
-    };
-  }
-
-  const query = String(args.query || '').trim();
-  if (!query) {
-    return { error: 'query 为空', content: JSON.stringify({ error: 'query 为空' }) };
-  }
-  const data = await runWebSearch(accessKey, query);
-  const results = (Array.isArray(data?.results) ? data.results : []).map((item) => ({
-    title: item.title,
-    url: item.url,
-    text: String(item.text || '').slice(0, 1500),
-  }));
-
-  if (!results.length) {
-    return {
-      results,
-      content: JSON.stringify({
-        query,
-        results: [],
-        note: '该查询没有返回结果，请不要再重复搜索同类关键词，直接基于你已有的知识回答。',
-      }),
-    };
-  }
+  const parsed = parseMcpToolName(call.name);
 
   return {
-    results,
-    content: JSON.stringify({ query, results }),
+    type: 'mcp',
+    server: parsed?.server || '',
+    name: parsed?.name || call.name,
+    args,
+    argText: formatMcpArgs(args),
+    label: 'MCP 工具',
+  };
+}
+
+async function executeTool(accessKey, call, signal) {
+  const args = parseToolArguments(call.arguments);
+  const parsed = parseMcpToolName(call.name);
+
+  if (!parsed) {
+    return { error: `未知工具：${call.name}`, content: JSON.stringify({ error: `未知工具：${call.name}` }) };
+  }
+
+  const data = await runMcpTool(accessKey, parsed.server, parsed.name, args, signal);
+  const text = String(data.text || '').slice(0, MAX_TOOL_RESULT_CHARS);
+  if (data.isError) {
+    const message = text || 'MCP 工具执行失败';
+    return {
+      error: message,
+      excerpt: message.slice(0, 800),
+      content: JSON.stringify({ error: message }),
+    };
+  }
+  return {
+    mcp: true,
+    server: parsed.server,
+    name: parsed.name,
+    excerpt: text.slice(0, 800),
+    content: text || JSON.stringify({ ok: true, server: parsed.server, name: parsed.name }),
   };
 }
 
@@ -1247,38 +1269,14 @@ function closeReasoningStep(message) {
   }
 }
 
-function finishAssistant(message) {
-  const reasoningLen = (message.trace || [])
-    .filter((activity) => activity.type === 'think')
-    .reduce((sum, activity) => sum + String(activity.text || '').length, 0);
-
-  if (!String(message.content || '').trim()) {
-    message.content = reasoningLen
-      ? '（模型只返回了思考内容，没有正文。可展开上方「思考过程」查看。）'
-      : '（上游返回为空，请重试。）';
-  }
-}
-
 function finalizeAssistant(message, finishReason) {
-  const reasoningLen = (message.trace || [])
-    .filter((activity) => activity.type === 'think')
-    .reduce((sum, activity) => sum + String(activity.text || '').length, 0);
-
-  if (!String(message.content || '').trim()) {
-    if (finishReason === 'length') {
-      message.content = reasoningLen
-        ? '（模型把 token 预算全部用在思考上，正文还没开始就达到上限了。可提高 MAX_TOKENS，或换一个思考更简短的模型后重试。）'
-        : '（达到 token 上限，但没有生成正文，请提高 MAX_TOKENS 或重试。）';
-    } else if (reasoningLen) {
-      message.content = '（模型只返回了思考内容，没有正文。可展开上方「思考过程」查看。）';
-    } else {
-      message.content = '（上游返回为空。）';
-    }
-    return;
-  }
+  const hasReasoning = message.trace?.some((activity) => activity.type === 'think' && activity.text) ||
+    THINK_ANY_RE.test(message.content);
 
   if (finishReason === 'length') {
-    message.content += '\n\n> ⚠️ 输出达到 token 上限被截断。可提高 MAX_TOKENS。';
+    message.generationStatus = 'length';
+  } else if (!cleanAssistantText(message.content)) {
+    message.generationStatus = hasReasoning ? 'reasoning-only' : 'empty';
   }
 }
 
@@ -1336,29 +1334,28 @@ function estimateContextSize(conversation, pendingText = '') {
   return total;
 }
 
-function buildChatPayload(model, conversation, assistantMessage, attachments) {
-  const messages = conversation.messages
+function buildChatMessages(conversation, assistantMessage, attachments) {
+  return conversation.messages
     .filter((item) => item !== assistantMessage)
     .map((item, index, arr) => {
       if (item.role !== 'user') {
-        return { role: item.role, content: item.content };
+        const content = cleanAssistantText(item.content);
+        return content ? { role: item.role, content } : null;
       }
 
       const isLastUserMessage = index === arr.length - 1;
       const attachedFiles = isLastUserMessage ? attachments : [];
       return buildUserMessage(item, attachedFiles);
-    });
-
-  return {
-    model,
-    stream: true,
-    messages,
-  };
+    })
+    .filter(Boolean);
 }
 
 function buildUserMessage(message, attachments) {
   if (!attachments.length) {
-    return { role: 'user', content: message.content || '' };
+    const note = message.attachments?.length
+      ? `（此消息曾附带：${message.attachments.map((file) => file.name).join('、')}。附件正文未随历史消息保存。）`
+      : '';
+    return { role: 'user', content: [message.content, note].filter(Boolean).join('\n\n') };
   }
 
   const promptText = message.content || '请读取并处理这些附件。';
@@ -1372,29 +1369,13 @@ function buildUserMessage(message, attachments) {
   const nonInlineable = [];
 
   attachments.forEach((file) => {
-    if (file.kind === 'image') {
+    if (file.kind === 'image' && file.dataUrl) {
       // 图片：用 image_url + base64 data URL（OpenAI 标准）
       content.push({
         type: 'image_url',
         image_url: { url: file.dataUrl },
       });
-    } else if (file.kind === 'text') {
-      // 文本类文件：解码 base64，内联为 text block
-      let decoded = '';
-      try {
-        decoded = atob(file.base64);
-        // 尝试 UTF-8 解码（处理多字节字符）
-        decoded = new TextDecoder('utf-8').decode(
-          Uint8Array.from(atob(file.base64), (c) => c.charCodeAt(0))
-        );
-      } catch {
-        decoded = file.base64;
-      }
-      content.push({
-        type: 'text',
-        text: `文件名：${file.name}\n内容：\n\`\`\`\n${decoded}\n\`\`\``,
-      });
-    } else if (file.kind === 'document' || file.kind === 'pdf' || file.kind === 'docx' || file.kind === 'xlsx' || file.kind === 'pptx' || file.kind === 'archive') {
+    } else if (file.kind !== 'image' && file.kind !== 'file') {
       // 文档 / 表格 / 演示 / 压缩包：文本 + 内嵌图片
       const images = Array.isArray(file.images) ? file.images : [];
 
@@ -1419,7 +1400,7 @@ function buildUserMessage(message, attachments) {
       });
     } else {
       // 其他二进制：记录下来，后面统一追加描述
-      nonInlineable.push(file);
+      nonInlineable.push({ ...file, note: file.parseError });
     }
   });
 
@@ -1437,101 +1418,42 @@ function buildUserMessage(message, attachments) {
   return { role: 'user', content };
 }
 
-async function runWebSearch(accessKey, query) {
-  const response = await fetch(`${API_BASE_URL}/api/search`, {
+async function runMcpTool(accessKey, server, name, args, signal) {
+  const response = await fetch(`${API_BASE_URL}/api/mcp/call`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${accessKey}`,
     },
-    body: JSON.stringify({ query, fresh: true }),
+    body: JSON.stringify({ server, name, arguments: args || {} }),
+    signal,
   });
 
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error(data.error || `搜索失败（HTTP ${response.status}）`);
+    throw new Error(data.error || `MCP 调用失败（HTTP ${response.status}）`);
   }
   return data;
-}
-
-async function runWebFetch(accessKey, url) {
-  const response = await fetch(`${API_BASE_URL}/api/fetch`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${accessKey}`,
-    },
-    body: JSON.stringify({ url }),
-  });
-
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(data.error || `抓取失败（HTTP ${response.status}）`);
-  }
-  return data;
-}
-
-function buildSearchSystemPrompt(results) {
-  let budget = 6000;
-  const lines = [];
-  const today = new Date().toISOString().slice(0, 10);
-
-  results.forEach((item, index) => {
-    const snippet = String(item.text || '').replace(/\s+/g, ' ').trim();
-    const clipped = snippet.slice(0, Math.min(1500, Math.max(0, budget)));
-    budget -= clipped.length;
-    const date = item.publishedDate ? `\n发布时间：${String(item.publishedDate).slice(0, 10)}` : '';
-    lines.push(`[${index + 1}] ${item.title}\nURL: ${item.url}${date}\n${clipped}`);
-  });
-
-  return [
-    `今天是 ${today}。你已获得以下实时联网搜索结果（已按查询抽取相关片段），请直接基于这些资料回答。`,
-    '要求：',
-    '1. 优先采信「发布时间」最新、且明确给出具体数值/结论的片段；把其中的关键信息直接写进回答，不要只说"资料不足"。',
-    '2. 若片段之间互相矛盾（例如不同日期的天气），以最新日期为准，并说明差异。',
-    '3. 引用处用 [序号] 标注来源。',
-    '4. 只有在所有片段都确实缺少关键信息时，才说明资料不足，并指出具体缺什么。',
-    '',
-    ...lines,
-  ].join('\n');
 }
 
 async function regenLastAssistant() {
-  if (state.sending) return;
+  if (state.sending || state.loadingAttachments) return;
   const conversation = getActiveConversation();
   if (!conversation) return;
-
-  // 找到最后一条 assistant 消息，删掉它，重新发
-  const lastIdx = conversation.messages.map((m) => m.role).lastIndexOf('assistant');
-  if (lastIdx === -1) return;
-  conversation.messages.splice(lastIdx, 1);
 
   const accessKey = localStorage.getItem(ACCESS_KEY_STORAGE) || '';
   const model = state.selectedModel;
   if (!accessKey || !model) return;
 
-  const assistantMessage = { role: 'assistant', content: '', createdAt: Date.now() };
-  conversation.messages.push(assistantMessage);
-  conversation.updatedAt = Date.now();
-
-  state.sending = true;
-  updateSendingState();
-  renderMessages();
-
-  const lastUser = [...conversation.messages].reverse().find((item) => item.role === 'user');
-  try {
-    await sendChat(accessKey, model, conversation, assistantMessage, [], lastUser?.content || '');
-  } catch (err) {
-    assistantMessage.content = `请求失败：${err.message}`;
-  } finally {
-    state.sending = false;
-    updateSendingState();
-    conversation.updatedAt = Date.now();
-    persistConversations();
-    renderConversationList();
-    renderMessages();
-    focusComposer();
+  const lastIdx = conversation.messages.length - 1;
+  if (conversation.messages[lastIdx]?.role !== 'assistant') return;
+  if (conversation.messages[lastIdx - 1]?.attachments?.length) {
+    showToast('重新生成不会附带原文件；如需再次读取，请重新上传。', 'warn');
   }
+  const assistantMessage = { role: 'assistant', content: '', createdAt: Date.now() };
+  conversation.messages[lastIdx] = assistantMessage;
+  conversation.updatedAt = Date.now();
+  await generateReply(accessKey, model, conversation, assistantMessage, []);
 }
 
 function exportConversation() {
@@ -1548,6 +1470,8 @@ function exportConversation() {
       ? cleanAssistantText(msg.content)
       : String(msg.content || '').trim();
     lines.push(`${role}\n\n${content}`, '');
+    const status = generationStatusText(msg);
+    if (status) lines.push(`> ${status}`, '');
     if (msg.attachments?.length) {
       msg.attachments.forEach((f) => lines.push(`> 附件：${f.name} (${formatBytes(f.size)})`, ''));
     }
@@ -1559,6 +1483,8 @@ function exportConversation() {
           (activity.results || []).forEach((s, i) => lines.push(`  - [${i + 1}] ${s.title} — ${s.url}`));
         } else if (activity.type === 'fetch') {
           lines.push(`- 抓取网页：${activity.url}`, '');
+        } else if (activity.type === 'mcp') {
+          lines.push(`- MCP 工具：${activity.server ? `${activity.server} / ` : ''}${activity.name || ''}${activity.argText ? `（${activity.argText}）` : ''}`, '');
         } else if (activity.type === 'note' && activity.text) {
           lines.push(`- 模型说明：`, '', activity.text, '');
         } else if (activity.type === 'think' && activity.text) {
@@ -1617,6 +1543,8 @@ function sanitizeConversation(rawConversation) {
           role: message.role === 'assistant' ? 'assistant' : 'user',
           content: typeof message.content === 'string' ? message.content : '',
           createdAt: Number.isFinite(message.createdAt) ? message.createdAt : Date.now(),
+          generationStatus: typeof message.generationStatus === 'string' ? message.generationStatus : undefined,
+          generationError: truncate(message.generationError, MAX_STORED_TEXT_CHARS) || undefined,
           thinkMs: Number.isFinite(message.thinkMs) ? message.thinkMs : undefined,
           searchError: typeof message.searchError === 'string' ? message.searchError : undefined,
           trace: (Array.isArray(message.trace) ? message.trace : [])
@@ -1624,9 +1552,12 @@ function sanitizeConversation(rawConversation) {
             .slice(-MAX_STORED_TRACE_ITEMS)
             .map((activity) => ({
               id: typeof activity.id === 'string' ? activity.id : crypto.randomUUID(),
-              type: ['think', 'search', 'fetch', 'note'].includes(activity.type) ? activity.type : 'search',
+              type: ['think', 'search', 'fetch', 'note', 'mcp'].includes(activity.type) ? activity.type : 'search',
               query: truncate(activity.query, MAX_STORED_TEXT_CHARS),
               url: truncate(activity.url, 500),
+              server: truncate(activity.server, 50),
+              name: truncate(activity.name, 100),
+              argText: truncate(activity.argText, MAX_STORED_TEXT_CHARS),
               label: typeof activity.label === 'string' ? activity.label : '',
               excerpt: truncate(activity.excerpt, MAX_STORED_TEXT_CHARS),
               text: truncate(activity.text, MAX_STORED_TEXT_CHARS),
@@ -1652,7 +1583,7 @@ function sanitizeConversation(rawConversation) {
                   type: typeof file.type === 'string' ? file.type : 'application/octet-stream',
                   size: Number.isFinite(file.size) ? file.size : 0,
                   kind: typeof file.kind === 'string' ? file.kind : 'file',
-                  imageCount: Array.isArray(file.images) ? file.images.length : 0,
+                  imageCount: Number.isFinite(file.imageCount) ? file.imageCount : 0,
                 }))
             : [],
         }))
@@ -1689,11 +1620,11 @@ async function deleteConversation(id) {
     state.activeId = state.conversations[0].id;
   }
 
-  persistConversations();
+  const saved = persistConversations();
   renderConversationList();
   renderMessages();
   renderModelDropdown();
-  showToast('会话已删除', 'success');
+  if (saved) showToast('会话已删除', 'success');
 }
 
 function getActiveConversation() {
@@ -1733,12 +1664,13 @@ function renderConversationList() {
     });
 }
 
-function renderMessages() {
-  const conversation  = getActiveConversation();
+function renderMessages(forceBottom = false) {
+  const conversation = getActiveConversation();
+  const conversationChanged = conversation?.id !== lastRenderedConversationId;
+  const scrollNearBottom = isMessagesNearBottom();
 
   if (!conversation || !conversation.messages.length) {
-    stopLiveThinkTicker();
-    messagesEl.innerHTML = '';
+    messageRows.clear();
     const empty = document.createElement('div');
     empty.className = 'empty-state';
     empty.innerHTML = `
@@ -1747,109 +1679,63 @@ function renderMessages() {
         <p>输入访问密钥，选择模型，然后直接开始对话。支持上传图片、文档、压缩包等附件。</p>
       </div>
     `;
-    messagesEl.appendChild(empty);
+    messagesEl.replaceChildren(empty);
+    lastRenderedConversationId = conversation?.id;
+    updateScrollBottomButton();
     return;
   }
 
-  // 工具执行期间（模型还没开始流式输出）只原地刷新摘要，避免打断流式内容
-  const liveMsg = conversation.messages.find((m) => hasRunningActivity(m));
-  const liveToolOnly = liveMsg &&
-    Array.isArray(liveMsg.trace) &&
-    liveMsg.trace.some((activity) => activity.status === 'running' && activity.type !== 'think') &&
-    !liveMsg.trace.some((activity) => activity.type === 'think');
-  if (liveToolOnly && messagesEl.children.length > 0) {
-    const cot = messagesEl.querySelector('.cot.is-live');
-    if (cot) {
-      const titleEl = cot.querySelector('.cot-title');
-      const durEl = cot.querySelector('.cot-duration');
-      if (titleEl) titleEl.textContent = buildTraceSummary(liveMsg);
-      if (durEl) durEl.textContent = buildTraceDuration(liveMsg);
-      startLiveThinkTicker();
-      return;
+  if (conversationChanged || !messageRows.size) {
+    messageRows.clear();
+    messagesEl.replaceChildren();
+  }
+  const present = new Set(conversation.messages);
+  for (const [message, view] of messageRows) {
+    if (!present.has(message)) {
+      view.row.remove();
+      messageRows.delete(message);
     }
   }
-
-  // 全量重绘
-  const scrollNearBottom = Math.abs(messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight) < 80;
-  messagesEl.innerHTML = '';
-
-  conversation.messages.forEach((message) => {
-    const row = document.createElement('div');
-    const isAssistant = message.role === 'assistant';
-    row.className = `message-row ${isAssistant ? 'assistant-row' : 'user-row'}`;
-    row.innerHTML = isAssistant
-      ? `<div class="avatar assistant">N</div><div class="message-bubble"><div class="message-role">NekoAI</div><div class="message-content"></div><div class="message-attachments"></div></div>`
-      : `<div class="message-bubble"><div class="message-role">用户</div><div class="message-content"></div><div class="message-attachments"></div></div>`;
-
-    renderMessageContent(row.querySelector('.message-content'), message);
-
-    // 用户消息内容为空时隐藏气泡（如纯附件消息）
-    if (message.role === 'user') {
-      const contentEl = row.querySelector('.message-content');
-      if (!contentEl.children.length && !contentEl.textContent.trim()) {
-        contentEl.style.display = 'none';
-      }
+  const last = conversation.messages.at(-1);
+  for (const message of conversation.messages) {
+    let view = messageRows.get(message);
+    if (!view) {
+      view = createMessageRow(message);
+      messageRows.set(message, view);
+      messagesEl.appendChild(view.row);
+      renderMessageContent(view, message);
+    } else if (message === last) {
+      renderMessageContent(view, message);
     }
+    view.regen?.classList.toggle('hidden', message !== last || state.sending);
+  }
 
-    const attachmentWrap = row.querySelector('.message-attachments');
-    if (message.attachments?.length) {
-      message.attachments.forEach((file) => {
-        const chip = document.createElement('div');
-        chip.className = 'message-attachment-chip';
-        const images = file.imageCount ? ` · ${file.imageCount} 张图` : '';
-        chip.textContent = `${file.name} · ${formatBytes(file.size)}${images}`;
-        attachmentWrap.appendChild(chip);
-      });
-    }
+  if (forceBottom || conversationChanged || scrollNearBottom) {
+    scrollMessagesToBottom();
+  }
+  lastRenderedConversationId = conversation.id;
+  updateScrollBottomButton();
+}
 
-    // 复制按钮（所有消息）
-    const copyBtn = document.createElement('button');
-    copyBtn.className = 'message-copy-btn';
-    copyBtn.type = 'button';
-    copyBtn.textContent = '复制';
-    copyBtn.addEventListener('click', () => {
-      const plainText = message.role === 'assistant'
-        ? cleanAssistantText(message.content)
-        : String(message.content || '').trim();
-      navigator.clipboard.writeText(plainText).then(() => {
-        copyBtn.textContent = '已复制';
-        copyBtn.classList.add('copied');
-        setTimeout(() => { copyBtn.textContent = '复制'; copyBtn.classList.remove('copied'); }, 1500);
-      });
-    });
-    row.querySelector('.message-bubble').appendChild(copyBtn);
-
-    // 重新生成按钮（仅 assistant 最后一条）
-    const isLastAssistant = message.role === 'assistant' &&
-      conversation.messages[conversation.messages.length - 1] === message;
-    if (isLastAssistant && !state.sending) {
-      const regenBtn = document.createElement('button');
-      regenBtn.className = 'message-regen-btn';
-      regenBtn.type = 'button';
-      regenBtn.textContent = '重新生成';
-      regenBtn.addEventListener('click', () => regenLastAssistant());
-      row.querySelector('.message-bubble').appendChild(regenBtn);
-    }
-
-    messagesEl.appendChild(row);
+// 把消息区滚到底部；内容异步撑高（图片、字体、换行重排）后再补一次
+function scrollMessagesToBottom() {
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+  requestAnimationFrame(() => {
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+    updateScrollBottomButton();
   });
+  updateScrollBottomButton();
+}
 
-  // 代码块复制按钮事件委托
-  messagesEl.querySelectorAll('.copy-code-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const code = btn.previousElementSibling?.querySelector('code')?.textContent || '';
-      navigator.clipboard.writeText(code).then(() => {
-        btn.textContent = '已复制';
-        btn.classList.add('copied');
-        setTimeout(() => { btn.textContent = '复制'; btn.classList.remove('copied'); }, 1500);
-      });
-    });
-  });
+function isMessagesNearBottom(threshold = 80) {
+  return messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < threshold;
+}
 
-  if (liveMsg) startLiveThinkTicker();
-  else stopLiveThinkTicker();
-
-  if (scrollNearBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
+// 内容可滚动且已经明显往上翻时，显示「回到底部」按钮
+function updateScrollBottomButton() {
+  const scrollable = messagesEl.scrollHeight - messagesEl.clientHeight > 120;
+  const shouldShow = scrollable && !isMessagesNearBottom(120);
+  scrollBottomBtnEl.classList.toggle('hidden', !shouldShow);
 }
 
 const THINK_OPEN = '<' + 'think' + '>';
@@ -1869,6 +1755,78 @@ function stripThinkTags(text) {
     .replace(THINK_STRIP_RE, '')
     .replace(THINK_TRAILING_RE, '')
     .trim();
+}
+
+function scheduleMessageUpdate(message) {
+  if (pendingMessageFrame !== null || !messageRows.has(message)) return;
+  pendingMessageFrame = requestAnimationFrame(() => {
+    pendingMessageFrame = null;
+    const view = messageRows.get(message);
+    if (!view) return;
+    const follow = isMessagesNearBottom();
+    renderMessageContent(view, message);
+    if (follow) messagesEl.scrollTop = messagesEl.scrollHeight;
+    updateScrollBottomButton();
+  });
+}
+
+function createMessageRow(message) {
+  const row = document.createElement('div');
+  const isAssistant = message.role === 'assistant';
+  row.className = `message-row ${isAssistant ? 'assistant-row' : 'user-row'}`;
+  row.innerHTML = isAssistant
+    ? `<div class="avatar assistant">N</div><div class="message-bubble"><div class="message-role">NekoAI</div><div class="message-content"></div><div class="message-attachments"></div></div>`
+    : `<div class="message-bubble"><div class="message-role">用户</div><div class="message-content"></div><div class="message-attachments"></div></div>`;
+
+  const content = row.querySelector('.message-content');
+  const markdown = document.createElement('div');
+  content.append(markdown);
+
+  const attachments = row.querySelector('.message-attachments');
+  for (const file of message.attachments || []) {
+    const chip = document.createElement('div');
+    chip.className = 'message-attachment-chip';
+    const images = file.imageCount ? ` · ${file.imageCount} 张图` : '';
+    chip.textContent = `${file.name} · ${formatBytes(file.size)}${images}`;
+    attachments.appendChild(chip);
+  }
+
+  const bubble = row.querySelector('.message-bubble');
+  const copy = document.createElement('button');
+  copy.className = 'message-copy-btn';
+  copy.type = 'button';
+  copy.textContent = '复制';
+  copy.addEventListener('click', () => copyToClipboard(copy, displayedMessageText(message)));
+  bubble.appendChild(copy);
+
+  const view = { row, content, markdown };
+  if (isAssistant) {
+    view.status = document.createElement('div');
+    view.status.className = 'message-generation-status hidden';
+    content.appendChild(view.status);
+
+    view.regen = document.createElement('button');
+    view.regen.className = 'message-regen-btn hidden';
+    view.regen.type = 'button';
+    view.regen.textContent = '重新生成';
+    view.regen.addEventListener('click', () => regenLastAssistant());
+    bubble.appendChild(view.regen);
+  }
+  return view;
+}
+
+async function copyToClipboard(button, text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    button.textContent = '已复制';
+    button.classList.add('copied');
+    setTimeout(() => {
+      button.textContent = '复制';
+      button.classList.remove('copied');
+    }, 1500);
+  } catch {
+    showToast('复制失败，请手动选择并复制内容', 'warn');
+  }
 }
 
 function stripLeakedToolCalls(text) {
@@ -1901,22 +1859,43 @@ function extractLeakedToolCalls(text) {
   return calls;
 }
 
-function renderMessageContent(container, message) {
-  container.innerHTML = '';
-  const mainText = cleanAssistantText(message.content);
+function displayedMessageText(message) {
+  return message.role === 'assistant' ? cleanAssistantText(message.content) : String(message.content || '').trim();
+}
 
-  if (message.role === 'assistant' && hasTraceContent(message)) {
-    container.appendChild(buildThinkBlock(message));
+function generationStatusText(message) {
+  switch (message.generationStatus) {
+    case 'stopped': return '已停止生成';
+    case 'error': return `请求失败：${message.generationError || '未知错误'}`;
+    case 'length': return '已达到输出 token 上限。可调整服务端 MAX_TOKENS 后重试。';
+    case 'reasoning-only': return '模型只返回了思考内容，可展开「思考过程」查看。';
+    case 'empty': return '上游未返回正文，请重试。';
+    default: return '';
+  }
+}
+
+function renderMessageContent(view, message) {
+  const mainText = displayedMessageText(message);
+  if (message.role === 'assistant') {
+    if (hasTraceContent(message)) {
+      view.think ??= buildThinkBlock(view.content, message);
+      refreshThinkBlock(view.think, message);
+    } else if (view.think) {
+      view.think.details.remove();
+      view.think = null;
+    }
+    const status = generationStatusText(message);
+    view.status.textContent = status;
+    view.status.classList.toggle('hidden', !status);
   }
 
-  if (mainText) {
-    const div = document.createElement('div');
-    div.innerHTML = renderMarkdown(mainText);
-    div.querySelectorAll('img').forEach((img) => {
-      img.className = 'message-inline-image';
-    });
-    container.appendChild(div);
+  if (view.markdownText !== mainText) {
+    view.markdownText = mainText;
+    if (mainText) renderMarkdown(view.markdown, mainText);
+    else view.markdown.replaceChildren();
   }
+  view.markdown.classList.toggle('hidden', !mainText);
+  if (message.role === 'user') view.content.classList.toggle('hidden', !mainText);
 }
 
 function hasTraceContent(message) {
@@ -1928,35 +1907,44 @@ function hasTraceContent(message) {
 
 /* ── Chain of Thought（参考 rikkahub：思考 + 工具调用合并为一个折叠块） ── */
 
-function buildThinkBlock(message) {
-  const trace = ensureTrace(message);
-  const live = hasRunningActivity(message);
-  const isOpen = Boolean(message._thinkOpen);
-  const items = buildTraceItems(message, trace);
-
+function buildThinkBlock(container, message) {
   const details = document.createElement('details');
-  details.className = 'cot' + (live ? ' is-live' : '');
-  if (isOpen) details.open = true;
+  details.className = 'cot';
+  details.open = Boolean(message._thinkOpen);
 
   const summary = document.createElement('summary');
   summary.className = 'cot-summary';
   summary.innerHTML =
     '<span class="cot-spark">✦</span>' +
-    '<span class="cot-title">' + escapeHtml(buildTraceSummary(message)) + '</span>' +
-    '<span class="cot-duration">' + escapeHtml(buildTraceDuration(message)) + '</span>' +
+    '<span class="cot-title"></span>' +
+    '<span class="cot-duration"></span>' +
     '<span class="cot-caret"></span>';
   details.appendChild(summary);
-  details.addEventListener('toggle', () => {
-    message._thinkOpen = details.open;
-    if (details.open && hasRunningActivity(message)) renderMessages();
-  });
 
   const body = document.createElement('div');
   body.className = 'cot-body';
-  items.forEach((item) => body.appendChild(item));
   details.appendChild(body);
+  container.prepend(details);
+  const view = { details, title: summary.querySelector('.cot-title'), duration: summary.querySelector('.cot-duration'), body, dirty: true };
+  details.addEventListener('toggle', () => {
+    message._thinkOpen = details.open;
+    refreshThinkBody(view, message);
+  });
+  return view;
+}
 
-  return details;
+function refreshThinkBlock(view, message) {
+  view.details.classList.toggle('is-live', hasRunningActivity(message));
+  view.title.textContent = buildTraceSummary(message);
+  view.duration.textContent = buildTraceDuration(message);
+  view.dirty = true;
+  refreshThinkBody(view, message);
+}
+
+function refreshThinkBody(view, message) {
+  if (!view.details.open || !view.dirty) return;
+  view.body.replaceChildren(...buildTraceItems(message, ensureTrace(message)));
+  view.dirty = false;
 }
 
 function buildTraceItems(message, trace) {
@@ -1982,6 +1970,17 @@ function buildTraceItems(message, trace) {
           name: '抓取网页',
           detail: activity.url,
           link: activity.url,
+          meta: describeActivity(activity),
+          excerpt: activity.excerpt,
+          error: activity.error,
+        }));
+        break;
+      case 'mcp':
+        items.push(buildStepItem({
+          kind: 'mcp',
+          status: activity.status,
+          name: 'MCP 工具',
+          detail: (activity.server ? `${activity.server} / ` : '') + activity.name + (activity.argText ? `(${activity.argText})` : ''),
           meta: describeActivity(activity),
           excerpt: activity.excerpt,
           error: activity.error,
@@ -2057,16 +2056,17 @@ function buildStepItem({ kind, status, name, detail, link, meta, markdown, resul
     if (markdown) {
       const div = document.createElement('div');
       div.className = 'cot-markdown';
-      div.innerHTML = renderMarkdown(markdown);
+      renderMarkdown(div, markdown);
       body.appendChild(div);
     }
   } else {
     if (detail) {
       const line = document.createElement('div');
       line.className = 'cot-step-detail';
-      if (link) {
+      const url = webUrl(link);
+      if (url) {
         const a = document.createElement('a');
-        a.href = link;
+        a.href = url;
         a.target = '_blank';
         a.rel = 'noopener noreferrer';
         a.textContent = detail;
@@ -2088,13 +2088,16 @@ function buildStepItem({ kind, status, name, detail, link, meta, markdown, resul
       const list = document.createElement('div');
       list.className = 'cot-step-results';
       results.forEach((source, index) => {
-        const a = document.createElement('a');
-        a.className = 'cot-source';
-        a.href = source.url || '#';
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
-        a.textContent = '[' + (index + 1) + '] ' + (source.title || source.url || '来源');
-        list.appendChild(a);
+        const url = webUrl(source.url);
+        const item = document.createElement(url ? 'a' : 'span');
+        item.className = 'cot-source';
+        if (url) {
+          item.href = url;
+          item.target = '_blank';
+          item.rel = 'noopener noreferrer';
+        }
+        item.textContent = '[' + (index + 1) + '] ' + (source.title || source.url || '来源');
+        list.appendChild(item);
       });
       body.appendChild(list);
     }
@@ -2116,6 +2119,7 @@ function stepIcon(kind, status) {
   if (status === 'error') return '⚠';
   if (kind === 'search') return '🔍';
   if (kind === 'fetch') return '🌐';
+  if (kind === 'mcp') return '🛠';
   if (kind === 'think') return '💭';
   return '•';
 }
@@ -2128,6 +2132,7 @@ function describeActivity(activity) {
   if (activity.status === 'running') {
     if (activity.type === 'search') return '搜索中…';
     if (activity.type === 'fetch') return '抓取中…';
+    if (activity.type === 'mcp') return '调用中…';
     return '思考中…';
   }
   if (activity.status === 'error') return '失败';
@@ -2145,6 +2150,7 @@ function buildTraceSummary(message) {
   if (running) {
     if (running.type === 'search') return '正在联网搜索';
     if (running.type === 'fetch') return '正在抓取网页';
+    if (running.type === 'mcp') return '正在调用 MCP 工具';
     return '正在思考';
   }
 
@@ -2171,6 +2177,9 @@ function buildTraceSummary(message) {
 
   const uniqueFetchUrls = new Set(fetches.map((activity) => String(activity.url || '').replace(/\/+$/, '')).filter(Boolean));
   if (uniqueFetchUrls.size) parts.push('抓取 ' + uniqueFetchUrls.size + ' 页');
+
+  const mcpCalls = trace.filter((activity) => activity.type === 'mcp');
+  if (mcpCalls.length) parts.push('MCP ' + mcpCalls.length + ' 次');
 
   return parts.length ? parts.join(' · ') : '思考过程';
 }
@@ -2200,16 +2209,25 @@ function extractTaggedThinking(text) {
   return parts.filter(Boolean).join('\n\n');
 }
 
-function renderMarkdown(input) {
+function renderMarkdown(container, input) {
+  const { marked, DOMPurify } = window;
+  if (!marked || !DOMPurify?.isSupported) {
+    container.textContent = input;
+    container.classList.add('message-plain-text');
+    return;
+  }
+  container.classList.remove('message-plain-text');
   const renderer = new marked.Renderer();
+
+  renderer.html = ({ text }) => escapeHtml(text);
 
   renderer.code = ({ text }) => {
     const escaped = escapeHtml(text);
-    return `<div class="md-pre-wrap"><pre class="md-pre"><code>${escaped}</code></pre><button class="copy-code-btn" type="button">复制</button></div>`;
+    return `<pre class="md-pre"><code>${escaped}</code></pre>`;
   };
 
   renderer.image = ({ href, title, text }) => {
-    const url = safeUrl(href);
+    const url = safeImageUrl(href);
     if (!url) return escapeHtml(text || '');
     const isVideo = /\.(mp4|webm|ogg|mov)([?#]|$)/i.test(url) || /video/i.test(url);
     if (isVideo) {
@@ -2219,7 +2237,7 @@ function renderMarkdown(input) {
   };
 
   renderer.link = ({ href, text }) => {
-    const url = safeUrl(href);
+    const url = webUrl(href) || (/^mailto:/i.test(href) ? href : '');
     if (!url) return escapeHtml(text || '');
     const isVideo = /\.(mp4|webm|ogg|mov)([?#]|$)/i.test(url) || /video/i.test(url);
     if (isVideo) {
@@ -2228,7 +2246,25 @@ function renderMarkdown(input) {
     return `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(text || url)}</a>`;
   };
 
-  return sanitizeHtml(marked.parse(String(input || ''), { renderer, breaks: true }));
+  const fragment = DOMPurify.sanitize(marked.parse(input, { renderer, breaks: true }), {
+    RETURN_DOM_FRAGMENT: true,
+    FORBID_TAGS: ['style', 'form', 'input', 'button', 'iframe', 'object', 'embed'],
+    FORBID_ATTR: ['style'],
+    ALLOW_DATA_ATTR: false,
+    ADD_ATTR: ['target'],
+  });
+  // 可信交互控件在净化之后由 DOM API 创建，不让模型内容注入按钮。
+  for (const pre of fragment.querySelectorAll('pre.md-pre')) {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'md-pre-wrap';
+    pre.replaceWith(wrapper);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'copy-code-btn';
+    button.textContent = '复制';
+    wrapper.append(pre, button);
+  }
+  container.replaceChildren(fragment);
 }
 
 function extractImageDataUrls(text) {
@@ -2248,29 +2284,13 @@ function removeImageDataUrls(text) {
   return String(text || '').replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\n\r]+/g, '').trim();
 }
 
-function startLiveThinkTicker() {
-  if (state.liveThinkTimer) return;
-  state.liveThinkTimer = setInterval(() => {
-    renderMessages();
-  }, 1000);
-}
-
-function stopLiveThinkTicker() {
-  if (!state.liveThinkTimer) return;
-  clearInterval(state.liveThinkTimer);
-  state.liveThinkTimer = null;
-}
-
 function updateSendingState() {
-  sendBtnEl.disabled = state.sending;
-  sendBtnEl.textContent = state.sending ? '发送中...' : '发送';
-  if (state.sending) {
-    stopBtnEl.classList.remove('hidden');
-    sendBtnEl.classList.add('hidden');
-  } else {
-    stopBtnEl.classList.add('hidden');
-    sendBtnEl.classList.remove('hidden');
-  }
+  const busy = state.sending || state.loadingAttachments;
+  sendBtnEl.disabled = busy;
+  attachBtnEl.disabled = busy;
+  sendBtnEl.textContent = state.loadingAttachments ? '解析附件中…' : '发送';
+  stopBtnEl.classList.toggle('hidden', !state.sending);
+  sendBtnEl.classList.toggle('hidden', state.sending);
 }
 
 function autoResizeTextarea() {
@@ -2299,31 +2319,7 @@ function persistConversations() {
     return true;
   } catch (error) {
     console.warn('本地存储写入失败', error);
-  }
-
-  // 空间不足：逐步丢弃最旧的会话后重试
-  try {
-    let trimmed = safeConversations.map((conversation) => ({
-      ...conversation,
-      messages: conversation.messages.slice(-20),
-    }));
-
-    while (trimmed.length > 1) {
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(trimmed));
-        state.conversations = trimmed;
-        showToast('本地存储空间不足，已清理较早的会话记录', 'warn');
-        return true;
-      } catch {
-        trimmed = trimmed.slice(0, Math.max(1, trimmed.length - 10));
-      }
-    }
-
-    localStorage.removeItem(STORAGE_KEY);
-    showToast('本地存储空间不足，聊天记录未能保存', 'warn');
-    return false;
-  } catch (error) {
-    console.warn('本地存储清理失败', error);
+    showToast('无法保存新改动，已有记录未删除。请先导出重要会话。', 'warn');
     return false;
   }
 }
@@ -2509,49 +2505,14 @@ function showToast(message, variant = 'info') {
   }, 2600);
 }
 
-/* ── HTML 净化（防 XSS） ── */
-
-function sanitizeHtml(html) {
-  if (window.DOMPurify) {
-    return window.DOMPurify.sanitize(String(html || ''), {
-      FORBID_TAGS: ['style', 'form', 'input', 'button', 'iframe', 'object', 'embed'],
-      FORBID_ATTR: ['style', 'onerror', 'onload', 'onclick'],
-      ALLOW_DATA_ATTR: false,
-    });
-  }
-
-  // DOMPurify 未加载时的兜底：只放行最基础的标签
-  const template = document.createElement('template');
-  template.innerHTML = String(html || '');
-  const allowed = new Set(['P', 'BR', 'STRONG', 'EM', 'B', 'I', 'U', 'S', 'CODE', 'PRE', 'SPAN',
-    'UL', 'OL', 'LI', 'BLOCKQUOTE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'A', 'HR', 'TABLE',
-    'THEAD', 'TBODY', 'TR', 'TH', 'TD', 'DEL', 'DIV', 'IMG', 'DETAILS', 'SUMMARY']);
-  const walk = (node) => {
-    [...node.childNodes].forEach((child) => {
-      if (child.nodeType === 1) {
-        if (!allowed.has(child.tagName)) {
-          child.replaceWith(document.createTextNode(child.textContent || ''));
-          return;
-        }
-        [...child.attributes].forEach((attr) => {
-          const name = attr.name.toLowerCase();
-          if (name.startsWith('on') || name === 'style') child.removeAttribute(attr.name);
-          if ((name === 'href' || name === 'src') && /^\s*javascript:/i.test(attr.value)) {
-            child.removeAttribute(attr.name);
-          }
-        });
-        walk(child);
-      }
-    });
-  };
-  walk(template.content);
-  return template.innerHTML;
+function webUrl(url) {
+  const value = String(url || '').trim();
+  return /^https?:\/\//i.test(value) ? value : '';
 }
 
-function safeUrl(url) {
+function safeImageUrl(url) {
   const value = String(url || '').trim();
-  if (/^(https?:|mailto:|data:image\/)/i.test(value)) return value;
-  return '';
+  return webUrl(value) || (/^data:image\/(?:png|jpe?g|gif|webp|bmp|tiff?);base64,/i.test(value) ? value : '');
 }
 
 // 在文件末尾启动，确保所有 const 常量都已初始化

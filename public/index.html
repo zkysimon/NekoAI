@@ -7,7 +7,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="/styles.css?v=20260915a" />
+    <link rel="stylesheet" href="/styles.css?v=20261127a" />
   </head>
   <body>
     <div id="loginScreen" class="login-screen">
@@ -16,7 +16,7 @@
         <h1>NekoAI</h1>
         <p>先输入访问密钥，再进入聊天。</p>
         <form id="loginForm" class="login-form">
-          <input id="loginAccessKeyInput" type="password" placeholder="输入访问密钥" autocomplete="off" />
+          <input id="loginAccessKeyInput" type="password" aria-label="访问密钥" placeholder="输入访问密钥" autocomplete="off" />
           <button type="submit" class="send-btn login-btn">进入聊天</button>
         </form>
         <div id="loginError" class="login-error"></div>
@@ -69,16 +69,21 @@
         <section id="messages" class="messages"></section>
 
         <footer class="composer-shell">
+          <button id="scrollBottomBtn" class="scroll-bottom-btn hidden" type="button" aria-label="回到底部" title="回到底部">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+              <path d="M12 5v14M6 13l6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
           <form id="chatForm" class="composer-card">
             <div id="attachmentList" class="attachment-list"></div>
-            <textarea id="messageInput" placeholder="给 NekoAI 发消息" rows="1"></textarea>
+            <textarea id="messageInput" aria-label="消息" placeholder="给 NekoAI 发消息" rows="1"></textarea>
             <div class="composer-bottom compact-composer-bottom">
-              <label for="fileInput" id="attachBtn" class="attach-btn" aria-label="添加文件">
-                <svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <button type="button" id="attachBtn" class="attach-btn" aria-label="添加文件" title="添加文件">
+                <svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
                   <path d="M10 4v12M4 10h12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
                 </svg>
-              </label>
-              <div class="composer-hint">默认联网搜索 · 支持图片、PDF、Office、压缩包、代码</div>
+              </button>
+              <div class="composer-hint">联网搜索按需调用 · 支持图片、PDF、Office、压缩包、代码</div>
               <div class="composer-actions single-line-actions">
                 <button type="button" id="stopBtn" class="stop-btn compact-send-btn hidden">停止</button>
                 <button type="submit" id="sendBtn" class="send-btn compact-send-btn">发送</button>
@@ -102,13 +107,11 @@
 
     <div id="toastRoot" class="toast-root"></div>
 
-    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.7/dist/purify.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/mammoth@1.8.0/mammoth.browser.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
-    <script src="/config.js?v=20260915a"></script>
-    <script src="/app.js?v=20260915a" defer></script>
+    <script src="https://cdn.jsdelivr.net/npm/marked@18.3.0/lib/marked.umd.js"
+      integrity="sha384-hH4NOxDIQY57RnVrD2fqqLH/RL4DK2iPPnw/nHh2KuepyxA6z62hUUPNnuXf6AMX" crossorigin="anonymous" defer></script>
+    <script src="https://cdn.jsdelivr.net/npm/dompurify@3.5.0/dist/purify.min.js"
+      integrity="sha384-DOUwTXbuiiQxlONuue5N42674XXDfjIJ/LTPtJMZ2ZV1Ir4NRQ3OnM/yM505YQAc" crossorigin="anonymous" defer></script>
+    <script src="/config.js?v=20260915a" defer></script>
+    <script src="/app.js?v=20261127a" type="module"></script>
   </body>
 </html>

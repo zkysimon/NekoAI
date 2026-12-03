@@ -1,6 +1,7 @@
 name = "nekoai-api"
 main = "src/index.js"
 compatibility_date = "2026-03-12"
+compatibility_flags = ["enable_request_signal"]
 workers_dev = true
 
 # routes = [
