@@ -231,7 +231,17 @@ async function handleChat(request, env, headers) {
   });
 }
 
-const DEFAULT_MCP_TIMEOUT_MS = 30000;
+// Keep the default above xsearch-mcp's 90-second total budget.
+const DEFAULT_MCP_TIMEOUT_MS = 100_000;
+const DEFAULT_MCP_DISCOVERY_TIMEOUT_MS = 5_000;
+
+// Values are milliseconds; invalid values fall back to the defaults.
+function parseMcpTimeout(value, fallback, max) {
+  const raw = String(value ?? '').trim();
+  if (!/^\d+$/.test(raw)) return fallback;
+  const ms = Number(raw);
+  return Number.isSafeInteger(ms) && ms >= 1000 && ms <= max ? ms : fallback;
+}
 
 // 支持 JSON 数组、逗号/换行分隔，以及旧的单地址 MCP_SERVER_URL。
 function parseMcpServers(env) {
@@ -365,7 +375,7 @@ async function handleMcpTools(request, env, headers) {
   }
 
   const settled = await Promise.allSettled(
-    servers.map((server) => mcpRpc(server.url, 'tools/list', {}, request.signal, 5000)),
+    servers.map((server) => mcpRpc(server.url, 'tools/list', {}, request.signal, parseMcpTimeout(env.MCP_DISCOVERY_TIMEOUT_MS, DEFAULT_MCP_DISCOVERY_TIMEOUT_MS, 30_000))),
   );
 
   const tools = [];
@@ -442,7 +452,7 @@ async function handleMcpCall(request, env, headers) {
   }
 
   try {
-    const result = await mcpRpc(server.url, 'tools/call', { name, arguments: args }, request.signal, DEFAULT_MCP_TIMEOUT_MS);
+    const result = await mcpRpc(server.url, 'tools/call', { name, arguments: args }, request.signal, parseMcpTimeout(env.MCP_TIMEOUT_MS, DEFAULT_MCP_TIMEOUT_MS, 300_000));
     const content = Array.isArray(result?.content) ? result.content : [];
     const text = content
       .map((item) => {
