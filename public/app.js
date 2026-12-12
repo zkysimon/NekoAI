@@ -1,4 +1,5 @@
 import { readChatStream } from './chat-stream.js';
+import { createConversationStore } from './conversation-store.js';
 
 const STORAGE_KEY = 'nekoai.conversations';
 const ACCESS_KEY_STORAGE = 'nekoai.accessKey';
@@ -32,6 +33,7 @@ const ATTACHMENT_LIBRARIES = {
 const attachmentScripts = new Map();
 let pdfLibrary;
 
+const conversationStore = createConversationStore(STORAGE_KEY, sanitizeConversation, localStorage, navigator.locks);
 const state = {
   conversations: loadConversations(),
   activeId: null,
@@ -135,6 +137,7 @@ function bindEvents() {
 
   clearAllBtnEl.addEventListener('click', async () => {
     if (!state.conversations.length) return;
+    const ids = state.conversations.map(({ id }) => id);
     const confirmed = await confirmDialog({
       icon: '🗑️',
       title: '清空全部会话',
@@ -144,14 +147,13 @@ function bindEvents() {
     });
     if (!confirmed) return;
 
-    state.conversations = [];
+    if (!await persistConversations({ remove: ids, clear: true })) return;
     state.activeId = createConversation();
-    const saved = persistConversations();
     renderConversationList();
     renderMessages();
     renderModelDropdown();
     focusComposer();
-    if (saved) showToast('已清空全部会话', 'success');
+    showToast('已清空全部会话', 'success');
   });
 
   modelDropdownButtonEl.addEventListener('click', () => {
@@ -1612,7 +1614,7 @@ async function deleteConversation(id) {
   });
   if (!confirmed) return;
 
-  state.conversations = state.conversations.filter((item) => item.id !== id);
+  if (!await persistConversations({ remove: [id] })) return;
 
   if (!state.conversations.length) {
     state.activeId = createConversation();
@@ -1620,11 +1622,10 @@ async function deleteConversation(id) {
     state.activeId = state.conversations[0].id;
   }
 
-  const saved = persistConversations();
   renderConversationList();
   renderMessages();
   renderModelDropdown();
-  if (saved) showToast('会话已删除', 'success');
+  showToast('会话已删除', 'success');
 }
 
 function getActiveConversation() {
@@ -2311,27 +2312,34 @@ function applyThemeByTime() {
   document.body.classList.toggle('theme-light', isLight);
 }
 
-function persistConversations() {
-  const safeConversations = state.conversations.map((conversation) => sanitizeConversation(conversation)).filter(Boolean);
-
+async function persistConversations(options) {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(safeConversations));
+    const result = await conversationStore.commit(state, options);
+    if (result === 'forked') {
+      renderConversationList();
+      showToast('其他标签页也修改了此会话，已将本页内容另存为冲突副本。', 'warn');
+    } else if (result === 'stale-delete') {
+      showToast('其他标签页已更新会话，未删除。请刷新后重新确认。', 'warn');
+      return false;
+    } else if (result === 'deleted') {
+      showToast('其他标签页已删除会话，本页对该会话的改动未保存，请先导出。', 'warn');
+      return false;
+    }
     return true;
   } catch (error) {
     console.warn('本地存储写入失败', error);
-    showToast('无法保存新改动，已有记录未删除。请先导出重要会话。', 'warn');
+    showToast(navigator.locks
+      ? '无法保存新改动，已有记录未删除。请先导出重要会话。'
+      : '当前浏览器不支持安全保存，请导出会话并使用支持 Web Locks 的 HTTPS 页面。', 'warn');
     return false;
   }
 }
 
 function loadConversations() {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.map((conversation) => sanitizeConversation(conversation)).filter(Boolean);
-  } catch {
+    return conversationStore.load();
+  } catch (error) {
+    console.warn('本地存储读取失败', error);
     return [];
   }
 }
