@@ -36,6 +36,7 @@ let pdfLibrary;
 const conversationStore = createConversationStore(STORAGE_KEY, sanitizeConversation, localStorage, navigator.locks);
 const state = {
   conversations: [],
+  historyReadOnly: false,
   activeId: null,
   models: [],
   selectedModel: localStorage.getItem(MODEL_STORAGE) || '',
@@ -60,6 +61,7 @@ const chatFormEl = document.getElementById('chatForm');
 const messageInputEl = document.getElementById('messageInput');
 const newChatBtnEl = document.getElementById('newChatBtn');
 const sendBtnEl = document.getElementById('sendBtn');
+const composerHintEl = document.getElementById('composerHint');
 const clearAllBtnEl = document.getElementById('clearAllBtn');
 const modelDropdownEl = document.getElementById('modelDropdown');
 const modelDropdownButtonEl = document.getElementById('modelDropdownButton');
@@ -94,11 +96,11 @@ async function boot() {
   loginAccessKeyInputEl.value = savedKey;
   const storageWarning = await loadConversations();
 
-  if (!state.conversations.length) {
+  if (!state.conversations.length && !state.historyReadOnly) {
     const id = createConversation();
     state.activeId = id;
   } else {
-    state.activeId = state.conversations[0].id;
+    state.activeId = state.conversations[0]?.id ?? null;
   }
 
   bindEvents();
@@ -129,6 +131,7 @@ function bindEvents() {
   });
 
   newChatBtnEl.addEventListener('click', () => {
+    if (rejectReadOnlyAction()) return;
     state.activeId = createConversation();
     persistConversations();
     renderConversationList();
@@ -138,7 +141,7 @@ function bindEvents() {
   });
 
   clearAllBtnEl.addEventListener('click', async () => {
-    if (!state.conversations.length) return;
+    if (rejectReadOnlyAction() || !state.conversations.length) return;
     const ids = state.conversations.map(({ id }) => id);
     const confirmed = await confirmDialog({
       icon: '🗑️',
@@ -181,10 +184,12 @@ function bindEvents() {
   });
 
 
-  attachBtnEl.addEventListener('click', () => fileInputEl.click());
+  attachBtnEl.addEventListener('click', () => {
+    if (!rejectReadOnlyAction()) fileInputEl.click();
+  });
 
   fileInputEl.addEventListener('change', async () => {
-    if (state.loadingAttachments || state.sending) return;
+    if (rejectReadOnlyAction() || state.loadingAttachments || state.sending) return;
     const files = Array.from(fileInputEl.files || []);
     if (!files.length) return;
     const accessKey = localStorage.getItem(ACCESS_KEY_STORAGE) || '';
@@ -247,7 +252,7 @@ function bindEvents() {
 
   chatFormEl.addEventListener('submit', async (event) => {
     event.preventDefault();
-    if (state.sending || state.loadingAttachments) return;
+    if (rejectReadOnlyAction() || state.sending || state.loadingAttachments) return;
 
     const text = messageInputEl.value.trim();
     if (!text && !state.pendingAttachments.length) return;
@@ -288,7 +293,7 @@ function bindEvents() {
     }
 
     const conversation = getActiveConversation();
-    if (!conversation || state.sending || state.loadingAttachments) return;
+    if (!conversation || rejectReadOnlyAction() || state.sending || state.loadingAttachments) return;
     conversation.updatedAt = Date.now();
     conversation.model = model;
 
@@ -337,13 +342,13 @@ async function loginWithKey(key, surfaceError = true) {
       throw new Error(data.error || '访问密钥无效');
     }
 
-    localStorage.setItem(ACCESS_KEY_STORAGE, key);
+    if (!state.historyReadOnly) localStorage.setItem(ACCESS_KEY_STORAGE, key);
     state.authenticated = true;
     state.models = Array.isArray(data.models) ? data.models : [];
     const activeConversation = getActiveConversation();
     const preferred = activeConversation?.model || state.selectedModel;
     state.selectedModel = state.models.find((item) => item.id === preferred)?.id || state.models[0]?.id || '';
-    localStorage.setItem(MODEL_STORAGE, state.selectedModel);
+    if (!state.historyReadOnly) localStorage.setItem(MODEL_STORAGE, state.selectedModel);
     renderModelDropdown();
     showApp();
     focusComposer();
@@ -353,8 +358,10 @@ async function loginWithKey(key, surfaceError = true) {
     state.authenticated = false;
     state.models = [];
     state.selectedModel = '';
-    localStorage.removeItem(MODEL_STORAGE);
-    localStorage.removeItem(ACCESS_KEY_STORAGE);
+    if (!state.historyReadOnly) {
+      localStorage.removeItem(MODEL_STORAGE);
+      localStorage.removeItem(ACCESS_KEY_STORAGE);
+    }
     renderModelDropdown();
     if (surfaceError) {
       setLoginError(error.message || '登录失败');
@@ -412,7 +419,7 @@ function renderModelDropdown() {
   const current = state.models.find((item) => item.id === state.selectedModel);
   modelDropdownLabelEl.textContent = current?.label || current?.id || '选择模型';
   modelDropdownMenuEl.innerHTML = '';
-  modelDropdownButtonEl.disabled = !state.models.length;
+  modelDropdownButtonEl.disabled = state.historyReadOnly || !state.models.length;
   modelDropdownButtonEl.setAttribute('aria-expanded', modelDropdownEl.classList.contains('open') ? 'true' : 'false');
 
   if (!state.models.length) {
@@ -431,6 +438,7 @@ function renderModelDropdown() {
     button.className = `model-option${model.id === state.selectedModel ? ' active' : ''}`;
     button.textContent = model.label || model.id;
     button.addEventListener('click', () => {
+      if (rejectReadOnlyAction()) return;
       state.selectedModel = model.id;
       localStorage.setItem(MODEL_STORAGE, model.id);
       const conversation = getActiveConversation();
@@ -933,6 +941,7 @@ async function waitForMcpTools(accessKey, signal) {
 }
 
 async function generateReply(accessKey, model, conversation, assistantMessage, attachments) {
+  if (rejectReadOnlyAction()) return;
   const controller = new AbortController();
   const { signal } = controller;
   state.abortController = controller;
@@ -1441,7 +1450,7 @@ async function runMcpTool(accessKey, server, name, args, signal) {
 }
 
 async function regenLastAssistant() {
-  if (state.sending || state.loadingAttachments) return;
+  if (rejectReadOnlyAction() || state.sending || state.loadingAttachments) return;
   const conversation = getActiveConversation();
   if (!conversation) return;
 
@@ -1604,6 +1613,7 @@ function sanitizeConversation(rawConversation) {
 }
 
 async function deleteConversation(id) {
+  if (rejectReadOnlyAction()) return;
   const target = state.conversations.find((item) => item.id === id);
   if (!target) return;
 
@@ -1658,7 +1668,10 @@ function renderConversationList() {
         closeMobileSidebar();
       });
 
-      item.querySelector('.conversation-delete').addEventListener('click', (event) => {
+      const deleteButton = item.querySelector('.conversation-delete');
+      deleteButton.hidden = state.historyReadOnly;
+      deleteButton.disabled = state.historyReadOnly;
+      deleteButton.addEventListener('click', (event) => {
         event.stopPropagation();
         deleteConversation(conversation.id);
       });
@@ -1710,7 +1723,7 @@ function renderMessages(forceBottom = false) {
     } else if (message === last) {
       renderMessageContent(view, message);
     }
-    view.regen?.classList.toggle('hidden', message !== last || state.sending);
+    view.regen?.classList.toggle('hidden', state.historyReadOnly || message !== last || state.sending);
   }
 
   if (forceBottom || conversationChanged || scrollNearBottom) {
@@ -2287,10 +2300,23 @@ function removeImageDataUrls(text) {
   return String(text || '').replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\n\r]+/g, '').trim();
 }
 
+const HISTORY_READ_ONLY_NOTICE = '聊天记录暂时只读，只能查看和导出。请刷新后重试。';
+
+function rejectReadOnlyAction() {
+  if (!state.historyReadOnly) return false;
+  showToast(HISTORY_READ_ONLY_NOTICE, 'warn');
+  return true;
+}
+
 function updateSendingState() {
+  const { historyReadOnly } = state;
   const busy = state.sending || state.loadingAttachments;
-  sendBtnEl.disabled = busy;
-  attachBtnEl.disabled = busy;
+  sendBtnEl.disabled = historyReadOnly || busy;
+  attachBtnEl.disabled = historyReadOnly || busy;
+  messageInputEl.disabled = historyReadOnly;
+  newChatBtnEl.disabled = historyReadOnly;
+  clearAllBtnEl.disabled = historyReadOnly;
+  if (historyReadOnly) composerHintEl.textContent = HISTORY_READ_ONLY_NOTICE;
   sendBtnEl.textContent = state.loadingAttachments ? '解析附件中…' : '发送';
   stopBtnEl.classList.toggle('hidden', !state.sending);
   sendBtnEl.classList.toggle('hidden', state.sending);
@@ -2340,11 +2366,13 @@ async function persistConversations(options) {
 async function loadConversations() {
   try {
     state.conversations = await conversationStore.load();
-    return conversationStore.readOnly
-      ? '旧会话已打开，但暂时只能查看和导出。原记录未改动，请刷新后重试保存。'
+    state.historyReadOnly = conversationStore.readOnly || !navigator.locks;
+    return state.historyReadOnly
+      ? HISTORY_READ_ONLY_NOTICE
       : '';
   } catch (error) {
     console.warn('本地存储读取失败', error);
+    state.historyReadOnly = true;
     return '无法读取本地聊天记录。原记录未改动，请不要清除网站数据。';
   }
 }
