@@ -1,5 +1,5 @@
 import { readChatStream } from './chat-stream.js';
-import { createConversationStore } from './conversation-store.js';
+import { createConversationStore } from './conversation-store.js?v=20261213a';
 
 const STORAGE_KEY = 'nekoai.conversations';
 const ACCESS_KEY_STORAGE = 'nekoai.accessKey';
@@ -35,7 +35,7 @@ let pdfLibrary;
 
 const conversationStore = createConversationStore(STORAGE_KEY, sanitizeConversation, localStorage, navigator.locks);
 const state = {
-  conversations: loadConversations(),
+  conversations: [],
   activeId: null,
   models: [],
   selectedModel: localStorage.getItem(MODEL_STORAGE) || '',
@@ -87,11 +87,12 @@ let lastRenderedConversationId = null;
 let pendingMessageFrame = null;
 const messageRows = new Map();
 
-function boot() {
+async function boot() {
   applyThemeByTime();
 
   const savedKey = localStorage.getItem(ACCESS_KEY_STORAGE) || '';
   loginAccessKeyInputEl.value = savedKey;
+  const storageWarning = await loadConversations();
 
   if (!state.conversations.length) {
     const id = createConversation();
@@ -113,6 +114,7 @@ function boot() {
   } else {
     showLogin();
   }
+  if (storageWarning) showToast(storageWarning, 'warn');
 }
 
 function bindEvents() {
@@ -2335,12 +2337,15 @@ async function persistConversations(options) {
   }
 }
 
-function loadConversations() {
+async function loadConversations() {
   try {
-    return conversationStore.load();
+    state.conversations = await conversationStore.load();
+    return conversationStore.readOnly
+      ? '旧会话已打开，但暂时只能查看和导出。原记录未改动，请刷新后重试保存。'
+      : '';
   } catch (error) {
     console.warn('本地存储读取失败', error);
-    return [];
+    return '无法读取本地聊天记录。原记录未改动，请不要清除网站数据。';
   }
 }
 

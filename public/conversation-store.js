@@ -2,21 +2,48 @@
 // actually seen; reading another tab's records during a save is not an edit.
 export function createConversationStore(key, sanitize, storage, locks) {
   let baseline = new Map();
+  let readOnly = false;
 
-  function read() {
+  const hasId = ({ id }) => typeof id === 'string' && id.trim() !== '';
+
+  function parseRecords() {
     const records = JSON.parse(storage.getItem(key) ?? '[]');
-    if (!Array.isArray(records) || records.some((row) => !row?.id || typeof row.id !== 'string') ||
-        new Set(records.map((row) => row.id)).size !== records.length) {
+    if (!Array.isArray(records) ||
+        records.some((row) => !row || typeof row !== 'object' || Array.isArray(row))) {
       throw new Error('无效的会话记录');
     }
     return records;
   }
 
-  function load() {
-    // Legacy rows may gain timestamps or trace IDs on load. Compare local
-    // edits to the normalized copy, but other tabs to the original bytes.
-    const records = read();
-    const rows = records.map((row) => sanitize(row));
+  function needsMigration(records) {
+    return records.some((row) => !hasId(row)) ||
+      new Set(records.map(({ id }) => id)).size !== records.length;
+  }
+
+  function read() {
+    const records = parseRecords();
+    if (needsMigration(records)) throw new Error('会话记录需要迁移');
+    return records;
+  }
+
+  function repairIds(records) {
+    const reserved = new Set(records.filter(hasId).map(({ id }) => id));
+    const seen = new Set();
+    return records.map((row) => {
+      if (hasId(row) && !seen.has(row.id)) {
+        seen.add(row.id);
+        return row;
+      }
+      let id;
+      do { id = crypto.randomUUID(); } while (reserved.has(id));
+      reserved.add(id);
+      return { ...row, id };
+    });
+  }
+
+  function remember(records, rows) {
+    // Compare local edits against normalized rows, and remote edits against
+    // the original stored fields, including fields unknown to this version.
     baseline = new Map(rows.map((row, index) => [row.id, {
       local: JSON.stringify(row),
       stored: JSON.stringify(records[index]),
@@ -24,8 +51,43 @@ export function createConversationStore(key, sanitize, storage, locks) {
     return rows;
   }
 
+  async function load() {
+    const initial = parseRecords();
+    if (!needsMigration(initial)) return remember(initial, initial.map((row) => sanitize(row)));
+    const viewOnly = (rows) => {
+      readOnly = true;
+      return rows;
+    };
+    if (!locks) return viewOnly(repairIds(initial).map((row) => sanitize(row)));
+
+    try {
+      return await locks.request(key, () => {
+        // A different tab may already have migrated or edited the records.
+        const current = parseRecords();
+        const migrating = needsMigration(current);
+        const records = migrating ? repairIds(current) : current;
+        const rows = records.map((row) => sanitize(row));
+        if (migrating) {
+          try {
+            // Only IDs change. A single atomic write keeps the old bytes
+            // intact if storage rejects the replacement.
+            storage.setItem(key, JSON.stringify(records));
+          } catch {
+            return viewOnly(rows);
+          }
+        }
+        return remember(records, rows);
+      });
+    } catch {
+      // If the lock could not be acquired, never write without it.
+      // Reread so we do not present a snapshot made obsolete while waiting.
+      return viewOnly(repairIds(parseRecords()).map((row) => sanitize(row)));
+    }
+  }
+
   // The read, comparison and write must all run inside the same cross-tab lock.
   function commit(state, { remove, clear = false } = {}) {
+    if (readOnly) throw new Error('旧会话当前为只读，请刷新后重试');
     if (!locks) throw new Error('当前环境不支持跨标签页锁');
     return locks.request(key, () => {
       const records = read();
@@ -86,5 +148,5 @@ export function createConversationStore(key, sanitize, storage, locks) {
     });
   }
 
-  return { load, commit };
+  return { load, commit, get readOnly() { return readOnly; } };
 }
