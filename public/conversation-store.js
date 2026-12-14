@@ -86,7 +86,7 @@ export function createConversationStore(key, sanitize, storage, locks) {
   }
 
   // The read, comparison and write must all run inside the same cross-tab lock.
-  function commit(state, { remove, clear = false } = {}) {
+  function commit(state, { remove, clear = false, only } = {}) {
     if (readOnly) throw new Error('旧会话当前为只读，请刷新后重试');
     if (!locks) throw new Error('当前环境不支持跨标签页锁');
     return locks.request(key, () => {
@@ -110,7 +110,8 @@ export function createConversationStore(key, sanitize, storage, locks) {
       const updates = [];
       let deleted = false;
       let forked = false;
-      for (const conversation of state.conversations) {
+      if (only && !state.conversations.includes(only)) return 'deleted';
+      for (const conversation of only ? [only] : state.conversations) {
         const row = sanitize(conversation);
         const previous = baseline.get(row.id);
         if (JSON.stringify(row) === previous?.local) continue;

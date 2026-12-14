@@ -192,3 +192,26 @@ test('unrecognized storage is not overwritten or silently dropped', async () => 
   await assert.rejects(page(), /无效/);
   assert.equal(written(), 0);
 });
+
+test('generation preflight saves only its target, ignoring unrelated unsaved changes', async () => {
+  const { page, read } = setup();
+  const other = await page();
+  const tab = await page();
+  await other.save({ remove: ['a'] });
+  const [removed, current] = tab.state.conversations;
+  removed.title = 'unsaved old tab edit';
+  current.messages.push('new draft');
+  assert.equal(await tab.save({ only: current }), 'saved');
+  assert.deepEqual(read().map((r) => [r.id, r.messages]), [['b', ['new draft']]]);
+  assert.equal(await tab.save({ only: removed }), 'deleted');
+  assert.deepEqual(read().map((r) => r.id), ['b']);
+});
+
+test('a generation preflight never writes a detached conversation', async () => {
+  const { page, written } = setup();
+  const tab = await page();
+  const detached = tab.state.conversations.shift();
+  detached.messages.push('old draft');
+  assert.equal(await tab.save({ only: detached }), 'deleted');
+  assert.equal(written(), 0);
+});

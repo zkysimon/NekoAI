@@ -1,5 +1,5 @@
 import { readChatStream } from './chat-stream.js';
-import { createConversationStore } from './conversation-store.js?v=20261213a';
+import { createConversationStore } from './conversation-store.js?v=20261214b';
 
 const STORAGE_KEY = 'nekoai.conversations';
 const ACCESS_KEY_STORAGE = 'nekoai.accessKey';
@@ -41,6 +41,7 @@ const state = {
   models: [],
   selectedModel: localStorage.getItem(MODEL_STORAGE) || '',
   sending: false,
+  savingRequest: false,
   abortController: null,
   loadingAttachments: false,
   pendingAttachments: [],
@@ -131,7 +132,7 @@ function bindEvents() {
   });
 
   newChatBtnEl.addEventListener('click', () => {
-    if (rejectReadOnlyAction()) return;
+    if (rejectReadOnlyAction() || state.savingRequest) return;
     state.activeId = createConversation();
     persistConversations();
     renderConversationList();
@@ -141,7 +142,7 @@ function bindEvents() {
   });
 
   clearAllBtnEl.addEventListener('click', async () => {
-    if (rejectReadOnlyAction() || !state.conversations.length) return;
+    if (rejectReadOnlyAction() || state.sending || !state.conversations.length) return;
     const ids = state.conversations.map(({ id }) => id);
     const confirmed = await confirmDialog({
       icon: '🗑️',
@@ -150,7 +151,7 @@ function bindEvents() {
       confirmLabel: '全部清空',
       danger: true,
     });
-    if (!confirmed) return;
+    if (!confirmed || state.sending) return;
 
     if (!await persistConversations({ remove: ids, clear: true })) return;
     state.activeId = createConversation();
@@ -294,6 +295,8 @@ function bindEvents() {
 
     const conversation = getActiveConversation();
     if (!conversation || rejectReadOnlyAction() || state.sending || state.loadingAttachments) return;
+    const previous = { updatedAt: conversation.updatedAt, model: conversation.model, title: conversation.title };
+    const messageCount = conversation.messages.length;
     conversation.updatedAt = Date.now();
     conversation.model = model;
 
@@ -320,11 +323,18 @@ function bindEvents() {
     conversation.messages.push(assistantMessage);
 
     const pendingAttachments = [...state.pendingAttachments];
-    state.pendingAttachments = [];
-    renderAttachments();
-    messageInputEl.value = '';
-    autoResizeTextarea();
-    await generateReply(accessKey, model, conversation, assistantMessage, pendingAttachments);
+    await generateReply(accessKey, model, conversation, assistantMessage, pendingAttachments, {
+      rollback() {
+        conversation.messages.length = messageCount;
+        Object.assign(conversation, previous);
+      },
+      accept() {
+        state.pendingAttachments = [];
+        renderAttachments();
+        messageInputEl.value = '';
+        autoResizeTextarea();
+      },
+    });
   });
 }
 
@@ -837,6 +847,7 @@ function renderAttachments() {
       <button class="attachment-remove" type="button">×</button>
     `;
     item.querySelector('.attachment-remove').addEventListener('click', () => {
+      if (state.savingRequest) return;
       state.pendingAttachments = state.pendingAttachments.filter((entry) => entry.id !== file.id);
       renderAttachments();
     });
@@ -940,22 +951,35 @@ async function waitForMcpTools(accessKey, signal) {
   }
 }
 
-async function generateReply(accessKey, model, conversation, assistantMessage, attachments) {
+async function generateReply(accessKey, model, conversation, assistantMessage, attachments, { rollback, accept }) {
   if (rejectReadOnlyAction()) return;
   const controller = new AbortController();
   const { signal } = controller;
   state.abortController = controller;
   state.sending = true;
+  state.savingRequest = true;
   stopBtnEl.disabled = false;
   updateSendingState();
-  persistConversations();
-  renderConversationList();
-  renderMessages(true);
+  const save = () => persistConversations({ only: conversation });
+  let accepted = false;
 
   try {
+    if (!await save()) {
+      rollback();
+      showToast('没有发送给模型，原内容仍在。恢复保存后可重试。', 'warn');
+      return;
+    }
+    accepted = true;
+    accept?.();
+    state.savingRequest = false;
+    updateSendingState();
+    renderConversationList();
+    renderMessages(true);
+    signal.throwIfAborted();
+
     const tools = await waitForMcpTools(accessKey, signal);
     const messages = buildChatMessages(conversation, assistantMessage, attachments);
-    const finishReason = await streamAgent(accessKey, model, messages, assistantMessage, tools.length > 0, signal);
+    const finishReason = await streamAgent(accessKey, model, messages, assistantMessage, tools.length > 0, signal, save);
     finalizeAssistant(assistantMessage, finishReason);
   } catch (error) {
     const status = signal.aborted ? 'stopped' : 'error';
@@ -963,29 +987,43 @@ async function generateReply(accessKey, model, conversation, assistantMessage, a
     assistantMessage.generationStatus = status;
     if (status === 'error') assistantMessage.generationError = error?.message || '未知错误';
   } finally {
-    state.abortController = null;
-    state.sending = false;
     if (pendingMessageFrame !== null) cancelAnimationFrame(pendingMessageFrame);
     pendingMessageFrame = null;
+    if (accepted) {
+      conversation.updatedAt = Date.now();
+      if (!await save()) {
+        showToast('本次回复未能保存，请在刷新前复制或导出。', 'warn');
+      }
+    }
+    state.abortController = null;
+    state.sending = false;
+    state.savingRequest = false;
     updateSendingState();
-    conversation.updatedAt = Date.now();
-    persistConversations();
     renderConversationList();
     renderMessages();
   }
 }
 
-async function streamAgent(accessKey, model, messages, assistantMessage, toolsEnabled, signal) {
+async function streamAgent(accessKey, model, messages, assistantMessage, toolsEnabled, signal, save) {
   const usedMcpCalls = new Set();
+
+  let calls = 0;
+  async function requestRound(toolChoice) {
+    signal.throwIfAborted();
+    // The first request already has a saved draft. Persist progress before spending on another request.
+    if (calls++ > 0 && !await save()) throw new Error('无法保存聊天进度，已停止后续模型请求。');
+    signal.throwIfAborted();
+    return streamRound(accessKey, model, messages, assistantMessage, toolsEnabled, signal, toolChoice);
+  }
 
   async function runRound(toolChoice) {
     try {
-      return await streamRound(accessKey, model, messages, assistantMessage, toolsEnabled, signal, toolChoice);
+      return await requestRound(toolChoice);
     } catch (error) {
       signal.throwIfAborted();
       if (!toolsEnabled || !error.toolOptionsRejected) throw error;
       toolsEnabled = false;
-      return await streamRound(accessKey, model, messages, assistantMessage, false, signal);
+      return await requestRound();
     }
   }
 
@@ -1464,9 +1502,16 @@ async function regenLastAssistant() {
     showToast('重新生成不会附带原文件；如需再次读取，请重新上传。', 'warn');
   }
   const assistantMessage = { role: 'assistant', content: '', createdAt: Date.now() };
+  const previous = conversation.messages[lastIdx];
+  const updatedAt = conversation.updatedAt;
   conversation.messages[lastIdx] = assistantMessage;
   conversation.updatedAt = Date.now();
-  await generateReply(accessKey, model, conversation, assistantMessage, []);
+  await generateReply(accessKey, model, conversation, assistantMessage, [], {
+    rollback() {
+      conversation.messages[lastIdx] = previous;
+      conversation.updatedAt = updatedAt;
+    },
+  });
 }
 
 function exportConversation() {
@@ -1613,7 +1658,7 @@ function sanitizeConversation(rawConversation) {
 }
 
 async function deleteConversation(id) {
-  if (rejectReadOnlyAction()) return;
+  if (rejectReadOnlyAction() || state.sending) return;
   const target = state.conversations.find((item) => item.id === id);
   if (!target) return;
 
@@ -1624,7 +1669,7 @@ async function deleteConversation(id) {
     confirmLabel: '删除',
     danger: true,
   });
-  if (!confirmed) return;
+  if (!confirmed || state.sending) return;
 
   if (!await persistConversations({ remove: [id] })) return;
 
@@ -2313,9 +2358,9 @@ function updateSendingState() {
   const busy = state.sending || state.loadingAttachments;
   sendBtnEl.disabled = historyReadOnly || busy;
   attachBtnEl.disabled = historyReadOnly || busy;
-  messageInputEl.disabled = historyReadOnly;
-  newChatBtnEl.disabled = historyReadOnly;
-  clearAllBtnEl.disabled = historyReadOnly;
+  messageInputEl.disabled = historyReadOnly || state.savingRequest;
+  newChatBtnEl.disabled = historyReadOnly || state.savingRequest;
+  clearAllBtnEl.disabled = historyReadOnly || state.sending;
   if (historyReadOnly) composerHintEl.textContent = HISTORY_READ_ONLY_NOTICE;
   sendBtnEl.textContent = state.loadingAttachments ? '解析附件中…' : '发送';
   stopBtnEl.classList.toggle('hidden', !state.sending);
