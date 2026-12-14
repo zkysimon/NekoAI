@@ -1,5 +1,5 @@
 import { readChatStream } from './chat-stream.js';
-import { createConversationStore } from './conversation-store.js?v=20261214b';
+import { createConversationStore } from './conversation-store.js?v=20261214c';
 
 const STORAGE_KEY = 'nekoai.conversations';
 const ACCESS_KEY_STORAGE = 'nekoai.accessKey';
@@ -33,7 +33,15 @@ const ATTACHMENT_LIBRARIES = {
 const attachmentScripts = new Map();
 let pdfLibrary;
 
-const conversationStore = createConversationStore(STORAGE_KEY, sanitizeConversation, localStorage, navigator.locks);
+const regenerating = new WeakMap();
+function sanitizeForStorage(conversation) {
+  const previous = regenerating.get(conversation);
+  if (!previous) return sanitizeConversation(conversation);
+  const messages = [...conversation.messages];
+  messages[previous.index] = previous.message;
+  return sanitizeConversation({ ...conversation, messages });
+}
+const conversationStore = createConversationStore(STORAGE_KEY, sanitizeForStorage, localStorage, navigator.locks);
 const state = {
   conversations: [],
   historyReadOnly: false,
@@ -951,7 +959,7 @@ async function waitForMcpTools(accessKey, signal) {
   }
 }
 
-async function generateReply(accessKey, model, conversation, assistantMessage, attachments, { rollback, accept }) {
+async function generateReply(accessKey, model, conversation, assistantMessage, attachments, { rollback, accept, finish }) {
   if (rejectReadOnlyAction()) return;
   const controller = new AbortController();
   const { signal } = controller;
@@ -960,7 +968,7 @@ async function generateReply(accessKey, model, conversation, assistantMessage, a
   state.savingRequest = true;
   stopBtnEl.disabled = false;
   updateSendingState();
-  const save = () => persistConversations({ only: conversation });
+  const save = () => persistConversations({ only: conversation, verify: true });
   let accepted = false;
 
   try {
@@ -990,6 +998,7 @@ async function generateReply(accessKey, model, conversation, assistantMessage, a
     if (pendingMessageFrame !== null) cancelAnimationFrame(pendingMessageFrame);
     pendingMessageFrame = null;
     if (accepted) {
+      finish?.();
       conversation.updatedAt = Date.now();
       if (!await save()) {
         showToast('本次回复未能保存，请在刷新前复制或导出。', 'warn');
@@ -1504,12 +1513,21 @@ async function regenLastAssistant() {
   const assistantMessage = { role: 'assistant', content: '', createdAt: Date.now() };
   const previous = conversation.messages[lastIdx];
   const updatedAt = conversation.updatedAt;
+  regenerating.set(conversation, { index: lastIdx, message: previous });
   conversation.messages[lastIdx] = assistantMessage;
   conversation.updatedAt = Date.now();
   await generateReply(accessKey, model, conversation, assistantMessage, [], {
     rollback() {
+      regenerating.delete(conversation);
       conversation.messages[lastIdx] = previous;
       conversation.updatedAt = updatedAt;
+    },
+    finish() {
+      regenerating.delete(conversation);
+      if (!assistantMessage.content.trim()) {
+        conversation.messages[lastIdx] = previous;
+        showToast(assistantMessage.generationError || '没有生成新回复，原回复已保留。', 'warn');
+      }
     },
   });
 }

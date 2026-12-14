@@ -86,7 +86,7 @@ export function createConversationStore(key, sanitize, storage, locks) {
   }
 
   // The read, comparison and write must all run inside the same cross-tab lock.
-  function commit(state, { remove, clear = false, only } = {}) {
+  function commit(state, { remove, clear = false, only, verify = false } = {}) {
     if (readOnly) throw new Error('旧会话当前为只读，请刷新后重试');
     if (!locks) throw new Error('当前环境不支持跨标签页锁');
     return locks.request(key, () => {
@@ -114,7 +114,8 @@ export function createConversationStore(key, sanitize, storage, locks) {
       for (const conversation of only ? [only] : state.conversations) {
         const row = sanitize(conversation);
         const previous = baseline.get(row.id);
-        if (JSON.stringify(row) === previous?.local) continue;
+        if (verify && previous && !latest.has(row.id)) return 'deleted';
+        if (JSON.stringify(row) === previous?.local && !(verify && changed(row.id))) continue;
         if (previous && !latest.has(row.id)) {
           // Keep the unsaved reply available for export, never revive a deletion.
           deleted = true;
@@ -144,6 +145,10 @@ export function createConversationStore(key, sanitize, storage, locks) {
           const serialized = JSON.stringify(row);
           baseline.set(row.id, { local: serialized, stored: serialized });
         }
+      } else if (verify) {
+        // Regeneration keeps the previous reply until a new one exists.
+        // Still exercise the write and require success before requesting the model.
+        storage.setItem(key, storage.getItem(key) ?? JSON.stringify(records));
       }
       return deleted ? 'deleted' : forked ? 'forked' : 'saved';
     });
