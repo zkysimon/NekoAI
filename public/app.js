@@ -1209,8 +1209,11 @@ async function streamRound(accessKey, model, messages, assistantMessage, toolsEn
   });
   closeReasoningStep(assistantMessage);
   scheduleMessageUpdate(assistantMessage);
-  if (result.toolCalls.length && !result.completed && !result.finishReason) {
-    throw new Error('上游工具调用未完整返回，请重试。');
+  // EOF alone does not prove completion; compatible providers may send either marker.
+  if (!result.completed && !result.finishReason) {
+    throw new Error(result.toolCalls.length
+      ? '上游工具调用未完整返回，请重试。'
+      : '上游回复未完整返回，请重试。');
   }
   return result;
 }
@@ -1524,9 +1527,14 @@ async function regenLastAssistant() {
     },
     finish() {
       regenerating.delete(conversation);
-      if (!assistantMessage.content.trim()) {
+      // Do not replace a previous answer with failed or non-displayable output.
+      // Keep existing stopped/length behavior when there is visible text.
+      if (assistantMessage.generationStatus === 'error' || !cleanAssistantText(assistantMessage.content)) {
         conversation.messages[lastIdx] = previous;
-        showToast(assistantMessage.generationError || '没有生成新回复，原回复已保留。', 'warn');
+        const reason = assistantMessage.generationStatus === 'reasoning-only'
+          ? '模型未返回正文。'
+          : generationStatusText(assistantMessage) || '没有生成新回复。';
+        showToast(`${reason} 原回复已保留。`, 'warn');
       }
     },
   });
